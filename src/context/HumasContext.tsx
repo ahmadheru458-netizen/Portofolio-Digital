@@ -111,8 +111,13 @@ interface HumasContextValue {
   isAccountDisabled: boolean;
   needsVerification: boolean;
   myRoleRequest: RoleRequest | null;
+  sessionNotice: string;
+  clearSessionNotice: () => void;
   gasAuthStatus: GasAuthStatusInfo;
   refreshGasAuthStatus: () => Promise<GasAuthStatusInfo>;
+  sheetRefreshing: boolean;
+  lastSheetRefreshAt: string;
+  refreshSpreadsheetNow: () => Promise<boolean>;
   loginWithEmail: (email: string, password: string) => Promise<boolean>;
   registerWithEmail: (name: string, email: string, password: string) => Promise<void>;
   loginWithGoogle: (loginHint?: string) => Promise<boolean>;
@@ -264,6 +269,12 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [sheetUser, setSheetUser] = useState<SpreadsheetUserSession | null>(null);
   const [sheetSessionToken, setSheetSessionToken] = useState<string>('');
   const sheetSessionTokenRef = useRef<string>('');
+  const [sessionNotice, setSessionNotice] = useState<string>('');
+  const clearSessionNotice = useCallback(() => setSessionNotice(''), []);
+  const [sheetRefreshing, setSheetRefreshing] = useState(false);
+  const [lastSheetRefreshAt, setLastSheetRefreshAt] = useState('');
+  const lastSheetFetchAtRef = useRef<number>(0);
+  const sheetRefreshPromiseRef = useRef<Promise<boolean> | null>(null);
   const [gasAuthStatus, setGasAuthStatus] = useState<GasAuthStatusInfo>({
     checked: false,
     reachable: false,
@@ -719,34 +730,102 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, []);
 
   const refreshSpreadsheetData = useCallback(
-    async (tokenOverride?: string) => {
-      const token = tokenOverride ?? sheetSessionTokenRef.current;
-      const snap = await readAllFromSpreadsheet(token || undefined);
-      if (snap) {
-        setSheetMou(snap.mouPartners);
-        setSheetGallery(snap.activityGallery);
-        setSheetPublications(snap.publicationProofs);
-        if (token) {
-          setSheetInquiries(snap.partnershipInquiries);
-        }
-        if (snap.spreadsheetUrl) {
-          setSpreadsheetUrl(snap.spreadsheetUrl);
-        }
-        setSheetDataLoaded(true);
+    async (tokenOverride?: string, retryOnFail = false): Promise<boolean> => {
+      if (sheetRefreshPromiseRef.current && !tokenOverride) {
+        return sheetRefreshPromiseRef.current;
       }
-      if (token) {
+
+      const run = async (): Promise<boolean> => {
+        setSheetRefreshing(true);
         try {
-          const users = await fetchSpreadsheetStaffUsers(token);
-          applySheetStaffLists(users);
-        } catch {
-          // Non-admin staff won't list staff directory
+          const token = tokenOverride ?? sheetSessionTokenRef.current;
+          let snap = await readAllFromSpreadsheet(token || undefined);
+          if (!snap && retryOnFail) {
+            await new Promise((r) => setTimeout(r, 1500));
+            snap = await readAllFromSpreadsheet(token || undefined);
+          }
+
+          if (!snap) return false;
+
+          lastSheetFetchAtRef.current = Date.now();
+          setLastSheetRefreshAt(
+            new Date().toLocaleTimeString('id-ID', {
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+            })
+          );
+
+          setSheetMou(snap.mouPartners);
+          setSheetGallery(snap.activityGallery);
+          setSheetPublications(snap.publicationProofs);
+          if (snap.spreadsheetUrl) {
+            setSpreadsheetUrl(snap.spreadsheetUrl);
+          }
+          setSheetDataLoaded(true);
+
+          if (token && snap.sessionChecked) {
+            if (snap.sessionValid === false) {
+              sheetSessionTokenRef.current = '';
+              setSheetSessionToken('');
+              setSheetUser(null);
+              setSheetStaffLists({ staffAccounts: [], roleInvites: [], roleRequests: [] });
+              setSheetInquiries([]);
+              setSessionNotice(
+                'Sesi login Spreadsheet Anda telah berakhir atau akses diperbarui oleh Admin Sekolah. Silakan masuk kembali.'
+              );
+              return true;
+            }
+            if (snap.currentUser) {
+              setSheetUser((prev) => {
+                if (
+                  prev &&
+                  prev.uid === snap.currentUser!.uid &&
+                  prev.role === snap.currentUser!.role &&
+                  prev.name === snap.currentUser!.name &&
+                  prev.isActive === snap.currentUser!.isActive
+                ) {
+                  return prev;
+                }
+                return snap.currentUser!;
+              });
+            }
+            setSheetInquiries(snap.partnershipInquiries);
+            if ((snap.currentUser?.role || '') === 'admin') {
+              try {
+                const users = await fetchSpreadsheetStaffUsers(token);
+                applySheetStaffLists(users);
+              } catch {
+                // Non-blocking
+              }
+            }
+          } else if (token) {
+            setSheetInquiries(snap.partnershipInquiries);
+          }
+
+          return true;
+        } finally {
+          setSheetRefreshing(false);
         }
-      }
+      };
+
+      const promise = run().finally(() => {
+        if (sheetRefreshPromiseRef.current === promise) {
+          sheetRefreshPromiseRef.current = null;
+        }
+      });
+      sheetRefreshPromiseRef.current = promise;
+      return promise;
     },
     [applySheetStaffLists]
   );
 
-  // Public real-time Firestore listeners + initial Spreadsheet read fallback
+  const refreshSpreadsheetNow = useCallback(
+    () => refreshSpreadsheetData(undefined, true),
+    [refreshSpreadsheetData]
+  );
+
+  // Public real-time Firestore listeners + initial Spreadsheet read (with automatic cold-start retry)
   useEffect(() => {
     const qMou = query(collection(db, 'mou_partners'), orderBy('createdAt', 'desc'), limit(50));
     const unsubMou = onSnapshot(
@@ -786,8 +865,8 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       () => setLoadedFlags((prev) => ({ ...prev, pubs: true }))
     );
 
-    // Load public Spreadsheet snapshot if Code.gs supports spreadsheet_read
-    refreshSpreadsheetData().catch(() => {});
+    // Load public Spreadsheet snapshot with retry for reliable mobile/cold-start loading
+    refreshSpreadsheetData(undefined, true).catch(() => {});
 
     return () => {
       unsubMou();
@@ -884,6 +963,38 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     refreshSpreadsheetData(sheetSessionToken).catch(() => {});
   }, [authSource, sheetSessionToken, refreshSpreadsheetData]);
 
+  // Cross-device auto-sync for Spreadsheet mode (on tab focus, visibilitychange, and gentle 35s polling)
+  useEffect(() => {
+    if (typeof window === 'undefined' || authSource === 'firebase') return;
+    if (authSource !== 'spreadsheet' && !gasAuthStatus.supportsAuth) return;
+
+    const triggerSyncIfStale = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastSheetFetchAtRef.current < 10000) return;
+      refreshSpreadsheetData().catch(() => {});
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerSyncIfStale();
+      }
+    };
+
+    window.addEventListener('focus', triggerSyncIfStale);
+    document.addEventListener('visibilitychange', onVisibility);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshSpreadsheetData().catch(() => {});
+      }
+    }, 35000);
+
+    return () => {
+      window.removeEventListener('focus', triggerSyncIfStale);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(timer);
+    };
+  }, [authSource, gasAuthStatus.supportsAuth, refreshSpreadsheetData]);
+
   // Unified staff lists for Admin Panel
   const staffAccounts = authSource === 'spreadsheet' ? sheetStaffLists.staffAccounts : fbStaffAccounts;
   const roleInvites = authSource === 'spreadsheet' ? sheetStaffLists.roleInvites : fbRoleInvites;
@@ -935,6 +1046,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       sheetSessionTokenRef.current = sessionToken;
       setSheetSessionToken(sessionToken);
       setSheetUser(sessionUser);
+      setSessionNotice('');
       setIsAccountDisabled(false);
       setFirestoreIssue('');
       if (sheetUrl) setSpreadsheetUrl(sheetUrl);
@@ -1386,17 +1498,25 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
     let savedId = `inq_${Date.now()}`;
     let firestoreSaved = false;
-    try {
-      const ref = await addDoc(collection(db, 'partnership_inquiries'), {
-        ...cleanPayload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      savedId = ref.id;
-      firestoreSaved = true;
-    } catch (error) {
-      if (!gasAuthStatus.reachable) {
-        handleFirestoreError(error, OperationType.CREATE, 'partnership_inquiries');
+
+    if (firestoreConnected) {
+      try {
+        const ref = await Promise.race([
+          addDoc(collection(db, 'partnership_inquiries'), {
+            ...cleanPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('firestore_timeout')), 5000)
+          ),
+        ]);
+        savedId = ref.id;
+        firestoreSaved = true;
+      } catch (error) {
+        if (!gasAuthStatus.reachable) {
+          handleFirestoreError(error, OperationType.CREATE, 'partnership_inquiries');
+        }
       }
     }
 
@@ -2377,40 +2497,38 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   // Resolved list precedence:
-  // In Spreadsheet auth mode -> prefer live Spreadsheet data when loaded (falling back to Firestore / demo if Spreadsheet is empty)
-  // In Firebase / Public mode -> prefer Firestore live data, then Spreadsheet snapshot if available, then demo data
+  // - In Spreadsheet auth mode -> once Spreadsheet loaded, use strictly Spreadsheet data so deletes/edits stay exact across devices.
+  // - In Public mode (!firebaseUser) -> prefer Spreadsheet data whenever Spreadsheet bridge is active or has records, so all devices/users see the exact same data.
+  // - In Firebase auth mode -> use Firestore live data (falling back to Spreadsheet snapshot if Firestore is empty).
+  const sheetHasRecords =
+    sheetMou.length > 0 ||
+    sheetGallery.length > 0 ||
+    sheetPublications.length > 0 ||
+    sheetInquiries.length > 0;
+  const preferSpreadsheetSource =
+    authSource === 'spreadsheet' ||
+    (!firebaseUser && sheetDataLoaded && (gasAuthStatus.supportsAuth || sheetHasRecords));
+
   const effectiveLiveMou = useMemo(() => {
-    if (authSource === 'spreadsheet') {
-      if (sheetMou.length > 0) return sheetMou;
-      if (liveMou.length > 0) return liveMou;
-      return [];
-    }
+    if (preferSpreadsheetSource && sheetDataLoaded) return sheetMou;
     if (liveMou.length > 0) return liveMou;
     if (sheetMou.length > 0) return sheetMou;
     return [];
-  }, [authSource, sheetMou, liveMou]);
+  }, [preferSpreadsheetSource, sheetDataLoaded, sheetMou, liveMou]);
 
   const effectiveLiveGallery = useMemo(() => {
-    if (authSource === 'spreadsheet') {
-      if (sheetGallery.length > 0) return sheetGallery;
-      if (liveGallery.length > 0) return liveGallery;
-      return [];
-    }
+    if (preferSpreadsheetSource && sheetDataLoaded) return sheetGallery;
     if (liveGallery.length > 0) return liveGallery;
     if (sheetGallery.length > 0) return sheetGallery;
     return [];
-  }, [authSource, sheetGallery, liveGallery]);
+  }, [preferSpreadsheetSource, sheetDataLoaded, sheetGallery, liveGallery]);
 
   const effectiveLivePubs = useMemo(() => {
-    if (authSource === 'spreadsheet') {
-      if (sheetPublications.length > 0) return sheetPublications;
-      if (livePublications.length > 0) return livePublications;
-      return [];
-    }
+    if (preferSpreadsheetSource && sheetDataLoaded) return sheetPublications;
     if (livePublications.length > 0) return livePublications;
     if (sheetPublications.length > 0) return sheetPublications;
     return [];
-  }, [authSource, sheetPublications, livePublications]);
+  }, [preferSpreadsheetSource, sheetDataLoaded, sheetPublications, livePublications]);
 
   const usingFallbackMou = (loadedFlags.mou || sheetDataLoaded) && effectiveLiveMou.length === 0;
   const usingFallbackGallery =
@@ -2450,7 +2568,8 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       : INITIAL_INQUIRIES.filter((item) => !dismissedDemoIds[item.id]);
   }, [authSource, sheetInquiries, liveInquiries, dismissedDemoIds]);
 
-  const loadingData = !loadedFlags.mou || !loadedFlags.gallery || !loadedFlags.pubs;
+  const loadingData =
+    !sheetDataLoaded && (!loadedFlags.mou || !loadedFlags.gallery || !loadedFlags.pubs);
 
   const syncDatabaseToSpreadsheet = async (): Promise<SpreadsheetSyncResult> => {
     if (!isAuthorizedStaff) {
@@ -2522,8 +2641,13 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         isAccountDisabled,
         needsVerification,
         myRoleRequest,
+        sessionNotice,
+        clearSessionNotice,
         gasAuthStatus,
         refreshGasAuthStatus,
+        sheetRefreshing,
+        lastSheetRefreshAt,
+        refreshSpreadsheetNow,
         loginWithEmail,
         registerWithEmail,
         loginWithGoogle,

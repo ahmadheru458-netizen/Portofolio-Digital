@@ -137,6 +137,8 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     isAccountDisabled,
     needsVerification,
     myRoleRequest,
+    sessionNotice,
+    clearSessionNotice,
     firestoreIssue,
     gasAuthStatus,
     refreshGasAuthStatus,
@@ -159,7 +161,20 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   );
   const [selectedQuickProfile, setSelectedQuickProfile] = useState<SavedAccountProfile | null>(null);
   const [useOtherAccount, setUseOtherAccount] = useState(false);
-  const [loginSourceChoice, setLoginSourceChoice] = useState<'spreadsheet' | 'firebase'>('firebase');
+  const [loginSourceChoice, setLoginSourceChoice] = useState<'spreadsheet' | 'firebase'>(() => {
+    const saved = loadSavedProfiles();
+    if (saved[0]?.provider === 'spreadsheet') return 'spreadsheet';
+    if (
+      isGoogleHostedStarterProject &&
+      typeof window !== 'undefined' &&
+      !window.location.hostname.endsWith('.run.app') &&
+      window.location.hostname !== 'localhost' &&
+      window.location.hostname !== '127.0.0.1'
+    ) {
+      return 'spreadsheet';
+    }
+    return 'firebase';
+  });
   const userToggledSourceRef = useRef(false);
 
   const [authMode, setAuthMode] = useState<'login' | 'register' | 'reset'>('login');
@@ -583,6 +598,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     setErrorMsg('');
     setErrorKind('none');
     setInfoMsg('');
+    clearSessionNotice();
     setClaimingPrimary(true);
     try {
       persistRememberedEmail(PRIMARY_ADMIN_EMAIL);
@@ -609,6 +625,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     setErrorMsg('');
     setErrorKind('none');
     setInfoMsg('');
+    clearSessionNotice();
     setLoading(true);
     try {
       persistRememberedEmail(targetEmail);
@@ -2171,6 +2188,23 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                   <div className="mt-4 flex items-start gap-2 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/50 text-xs text-emerald-700 dark:text-emerald-300 leading-relaxed">
                     <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>{infoMsg}</span>
+                  </div>
+                )}
+
+                {sessionNotice && !errorMsg && (
+                  <div className="mt-4 flex items-start justify-between gap-2 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 text-xs text-amber-800 dark:text-amber-200 leading-relaxed">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{sessionNotice}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={clearSessionNotice}
+                      aria-label="Tutup pemberitahuan sesi"
+                      className="p-0.5 rounded text-amber-600 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 cursor-pointer shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 )}
               </div>

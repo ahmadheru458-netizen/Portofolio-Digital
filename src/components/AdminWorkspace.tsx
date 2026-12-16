@@ -11,6 +11,7 @@ import {
   Newspaper,
   Pencil,
   Plus,
+  RefreshCw,
   Settings,
   Sun,
   Trash2,
@@ -80,6 +81,9 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     inquiryList,
     roleRequests,
     firestoreIssue,
+    sheetRefreshing,
+    lastSheetRefreshAt,
+    refreshSpreadsheetNow,
     uploadAssetToDrive,
     saveMouPartner,
     removeMouPartner,
@@ -439,6 +443,12 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
               Penyimpanan Drive:{' '}
               {isGasConfigured() ? 'Aktif (Apps Script)' : 'Mode Simulasi'}
             </span>
+            {lastSheetRefreshAt && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>Sinkron: {lastSheetRefreshAt}</span>
+              </>
+            )}
           </div>
         </div>
 
@@ -451,6 +461,20 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
             >
               <UserPlus className="w-3.5 h-3.5" />
               <span>Tambah User</span>
+            </button>
+          )}
+
+          {isGasConfigured() && (
+            <button
+              type="button"
+              disabled={sheetRefreshing}
+              onClick={() => {
+                refreshSpreadsheetNow().catch(() => {});
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${sheetRefreshing ? 'animate-spin text-[#0284C7]' : ''}`} />
+              <span>{sheetRefreshing ? 'Menyinkronkan...' : 'Segarkan Data'}</span>
             </button>
           )}
 

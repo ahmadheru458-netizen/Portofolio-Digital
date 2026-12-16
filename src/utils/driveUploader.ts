@@ -67,8 +67,11 @@ export function getGasWebAppUrl(): string {
   if (fromEnv) return fromEnv;
   if (typeof window !== 'undefined') {
     const stored = window.localStorage.getItem(GAS_STORAGE_KEY);
-    if (stored === GAS_DISABLED_SENTINEL) return '';
-    if (stored && stored.trim()) return stored.trim();
+    if (stored === GAS_DISABLED_SENTINEL) {
+      window.localStorage.removeItem(GAS_STORAGE_KEY);
+    } else if (stored && stored.trim() && validateGasWebAppUrl(stored).valid) {
+      return stored.trim();
+    }
   }
   return DEFAULT_GAS_WEBAPP_URL;
 }
@@ -79,7 +82,7 @@ export function setCustomGasWebAppUrl(url: string): void {
   if (trimmed) {
     window.localStorage.setItem(GAS_STORAGE_KEY, trimmed);
   } else {
-    window.localStorage.setItem(GAS_STORAGE_KEY, GAS_DISABLED_SENTINEL);
+    window.localStorage.removeItem(GAS_STORAGE_KEY);
   }
 }
 
@@ -211,11 +214,15 @@ export async function testGasConnection(rawUrl: string): Promise<GasConnectionTe
   const target = validation.normalizedUrl;
 
   try {
-    const res = await fetch(target, {
-      method: 'GET',
-      redirect: 'follow',
-      cache: 'no-store',
-    });
+    const res = await fetchWithTimeout(
+      target,
+      {
+        method: 'GET',
+        redirect: 'follow',
+        cache: 'no-store',
+      },
+      18000
+    );
 
     if (!res.ok) {
       return {
@@ -563,22 +570,47 @@ function enqueueSheetSync<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-async function postGasJson(url: string, bodyObj: unknown): Promise<Response> {
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit,
+  timeoutMs = 25000
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function postGasJson(url: string, bodyObj: unknown, timeoutMs = 25000): Promise<Response> {
   const payloadStr = JSON.stringify(sanitizeSheetPayload(bodyObj));
   try {
-    return await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: payloadStr,
-    });
-  } catch (err) {
-    await new Promise((r) => setTimeout(r, 450));
-    try {
-      return await fetch(url, {
+    return await fetchWithTimeout(
+      url,
+      {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: payloadStr,
-      });
+      },
+      timeoutMs
+    );
+  } catch (err) {
+    await new Promise((r) => setTimeout(r, 450));
+    try {
+      return await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: payloadStr,
+        },
+        timeoutMs
+      );
     } catch {
       throw err;
     }
@@ -774,6 +806,9 @@ export async function logoutViaSpreadsheet(sessionToken: string): Promise<void> 
 }
 
 export interface SpreadsheetDataSnapshot {
+  sessionChecked?: boolean;
+  sessionValid?: boolean;
+  currentUser?: SpreadsheetUserSession | null;
   mouPartners: MouPartner[];
   activityGallery: ActivityGallery[];
   publicationProofs: PublicationProof[];
@@ -789,6 +824,9 @@ export async function readAllFromSpreadsheet(
   try {
     const res = await callGasPost<{
       status: string;
+      sessionChecked?: boolean;
+      sessionValid?: boolean;
+      currentUser?: SpreadsheetUserSession | null;
       mouPartners?: MouPartner[];
       activityGallery?: ActivityGallery[];
       publicationProofs?: PublicationProof[];
@@ -799,6 +837,9 @@ export async function readAllFromSpreadsheet(
       ...(sessionToken ? { sessionToken } : {}),
     });
     return {
+      sessionChecked: Boolean(res.sessionChecked),
+      sessionValid: res.sessionValid,
+      currentUser: res.currentUser ?? null,
       mouPartners: Array.isArray(res.mouPartners) ? res.mouPartners : [],
       activityGallery: Array.isArray(res.activityGallery) ? res.activityGallery : [],
       publicationProofs: Array.isArray(res.publicationProofs) ? res.publicationProofs : [],

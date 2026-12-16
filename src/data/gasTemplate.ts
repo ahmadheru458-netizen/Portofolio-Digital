@@ -370,7 +370,40 @@ function requireWriteAuthorization_(body, operationName) {
   throw new Error('Autentikasi diperlukan untuk melakukan operasi ' + operationName + '.');
 }
 
-// ==================== SPREADSHEET STAFF HELPERS ====================
+// ==================== SPREADSHEET STAFF & LOCK HELPERS ====================
+
+function acquireLockOrThrow_(ms) {
+  var lock = LockService.getScriptLock();
+  try {
+    var ok = lock.tryLock(ms || 15000);
+    if (!ok) {
+      throw new Error('Server Spreadsheet sedang sibuk oleh pengguna lain. Silakan coba lagi beberapa detik.');
+    }
+    return lock;
+  } catch (e) {
+    throw new Error('Server Spreadsheet sedang memproses permintaan lain. Silakan coba ulangi sesaat lagi.');
+  }
+}
+
+function normalizeStaffRole_(rawRole) {
+  var r = String(rawRole || '').trim().toLowerCase();
+  if (!r) return '';
+  if (r.indexOf('admin') !== -1) return 'admin';
+  if (r.indexOf('humas') !== -1 || r.indexOf('staf') !== -1 && r.indexOf('calon') === -1) return 'humas';
+  if (r.indexOf('calon') !== -1 || r.indexOf('pending') !== -1) return 'calon_staf';
+  return r;
+}
+
+function normalizeStaffStatus_(rawStatus) {
+  var s = String(rawStatus || '').trim();
+  var lower = s.toLowerCase();
+  if (!lower || lower === 'aktif' || lower === 'active') return 'Aktif';
+  if (lower === 'nonaktif' || lower === 'inactive' || lower === 'disabled') return 'Nonaktif';
+  if (lower.indexOf('menunggu persetujuan') !== -1 || lower === 'pending') return 'Menunggu Persetujuan';
+  if (lower.indexOf('menunggu login') !== -1) return 'Menunggu Login Google';
+  if (lower === 'ditolak' || lower === 'rejected') return 'Ditolak';
+  return s;
+}
 
 function readStaffRows_(ss) {
   var sheet = getOrInitSheet(ss, SHEETS.STAFF, HEADERS_STAFF);
@@ -389,8 +422,8 @@ function readStaffRows_(ss) {
       uid: uid || ('sheet_' + sha256Hex_(email).slice(0, 16)),
       name: String(row[1] || '').trim(),
       email: email,
-      role: String(row[3] || '').trim().toLowerCase(),
-      status: String(row[4] || 'Aktif').trim(),
+      role: normalizeStaffRole_(row[3]),
+      status: normalizeStaffStatus_(row[4]),
       updatedAt: String(row[5] || '').trim(),
       passwordHash: String(row[6] || '').trim(),
     });
@@ -456,8 +489,7 @@ function handleAuthStatus() {
 }
 
 function handleAuthClaimPrimary(body) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  var lock = acquireLockOrThrow_(15000);
   try {
     var email = String(body.email || '').trim().toLowerCase();
     var password = String(body.password || '');
@@ -581,8 +613,7 @@ function handleAuthLogin(body) {
 }
 
 function handleAuthRegister(body) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  var lock = acquireLockOrThrow_(15000);
   try {
     var name = String(body.name || '').trim().slice(0, 100);
     var email = String(body.email || '').trim().toLowerCase();
@@ -704,8 +735,7 @@ function handleAuthListUsers(body) {
 
 function handleAuthUpsertUser(body) {
   requireAdminSession_(body);
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  var lock = acquireLockOrThrow_(15000);
   try {
     var email = String(body.email || '').trim().toLowerCase();
     var name = String(body.name || '').trim().slice(0, 100);
@@ -763,8 +793,7 @@ function handleAuthUpsertUser(body) {
 
 function handleAuthUpdateUser(body) {
   requireAdminSession_(body);
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  var lock = acquireLockOrThrow_(15000);
   try {
     var uid = String(body.uid || '').trim();
     var email = String(body.email || '').trim().toLowerCase();
@@ -816,8 +845,7 @@ function handleAuthUpdateUser(body) {
 
 function handleAuthApproveRequest(body) {
   requireAdminSession_(body);
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  var lock = acquireLockOrThrow_(15000);
   try {
     var uid = String(body.uid || '').trim();
     var email = String(body.email || '').trim().toLowerCase();
@@ -858,8 +886,7 @@ function handleAuthApproveRequest(body) {
 
 function handleAuthRejectRequest(body) {
   requireAdminSession_(body);
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  var lock = acquireLockOrThrow_(15000);
   try {
     var uid = String(body.uid || '').trim();
     var ss = getOrCreateSpreadsheet();
@@ -897,8 +924,7 @@ function handleAuthRejectRequest(body) {
 
 function handleAuthDeleteUser(body) {
   var session = requireAdminSession_(body);
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  var lock = acquireLockOrThrow_(15000);
   try {
     var uid = String(body.uid || '').trim();
     var email = String(body.email || '').trim().toLowerCase();
@@ -935,7 +961,8 @@ function handleReadAll(body) {
   var ss = getOrCreateSpreadsheet();
   ensureAllSheetsStructure(ss);
 
-  var session = body && body.sessionToken ? validateSessionToken_(body.sessionToken) : null;
+  var rawToken = body && body.sessionToken ? String(body.sessionToken).trim() : '';
+  var session = rawToken ? validateSessionToken_(rawToken) : null;
 
   // 1. MoU Partners
   var mouSheet = getOrInitSheet(ss, SHEETS.MOU, HEADERS_MOU);
@@ -946,6 +973,8 @@ function handleReadAll(body) {
     for (var i = 0; i < mouRows.length; i++) {
       var r = mouRows[i];
       if (!r[0] && !r[1]) continue;
+      var rawLogoUrl = String(r[8] || '');
+      var rawPdfUrl = String(r[9] || '');
       mouPartners.push({
         id: String(r[0] || ('mou_' + i)),
         partnerName: String(r[1] || ''),
@@ -955,11 +984,12 @@ function handleReadAll(body) {
         startDate: formatCellDate_(r[5]),
         endDate: formatCellDate_(r[6]),
         status: String(r[7] || 'Aktif'),
-        logoDriveId: extractDriveIdFromUrl_(String(r[8] || '')),
-        logoUrl: String(r[8] || ''),
-        pdfDriveId: extractDriveIdFromUrl_(String(r[9] || '')),
-        pdfPreviewUrl: String(r[9] || ''),
-        createdAt: String(r[10] || ''),
+        logoDriveId: extractDriveIdFromUrl_(rawLogoUrl),
+        logoUrl: normalizeDriveImageUrl_(rawLogoUrl),
+        pdfDriveId: extractDriveIdFromUrl_(rawPdfUrl),
+        pdfPreviewUrl: normalizeDrivePdfUrl_(rawPdfUrl),
+        createdAt: formatCellTimestamp_(r[10]),
+        _rowOrder: i,
       });
     }
   }
@@ -984,7 +1014,7 @@ function handleReadAll(body) {
         }
       }
       if (parsedImages.length === 0 && gr[7]) {
-        parsedImages = [{ driveId: extractDriveIdFromUrl_(String(gr[7])), url: String(gr[7]) }];
+        parsedImages = [{ driveId: extractDriveIdFromUrl_(String(gr[7])), url: normalizeDriveImageUrl_(String(gr[7])) }];
       }
       activityGallery.push({
         id: String(gr[0] || ('gal_' + g)),
@@ -994,7 +1024,8 @@ function handleReadAll(body) {
         location: String(gr[4] || ''),
         description: String(gr[5] || ''),
         images: parsedImages,
-        createdAt: String(gr[8] || ''),
+        createdAt: formatCellTimestamp_(gr[8]),
+        _rowOrder: g,
       });
     }
   }
@@ -1008,15 +1039,17 @@ function handleReadAll(body) {
     for (var p = 0; p < pubRows.length; p++) {
       var pr = pubRows[p];
       if (!pr[0] && !pr[1]) continue;
+      var rawShotUrl = String(pr[5] || '');
       publicationProofs.push({
         id: String(pr[0] || ('pub_' + p)),
         title: String(pr[1] || ''),
         mediaName: String(pr[2] || ''),
         publishedDate: formatCellDate_(pr[3]),
         articleUrl: String(pr[4] || ''),
-        screenshotDriveId: extractDriveIdFromUrl_(String(pr[5] || '')),
-        screenshotUrl: String(pr[5] || ''),
-        createdAt: String(pr[6] || ''),
+        screenshotDriveId: extractDriveIdFromUrl_(rawShotUrl),
+        screenshotUrl: normalizeDriveImageUrl_(rawShotUrl),
+        createdAt: formatCellTimestamp_(pr[6]),
+        _rowOrder: p,
       });
     }
   }
@@ -1040,7 +1073,8 @@ function handleReadAll(body) {
           collaborationType: String(qr[5] || 'Prakerin / Magang Siswa'),
           message: String(qr[6] || ''),
           status: String(qr[7] || 'Baru'),
-          createdAt: String(qr[8] || ''),
+          createdAt: formatCellTimestamp_(qr[8]),
+          _rowOrder: q,
         });
       }
     }
@@ -1048,13 +1082,45 @@ function handleReadAll(body) {
 
   return jsonResponse({
     status: 'success',
-    mouPartners: mouPartners,
-    activityGallery: activityGallery,
-    publicationProofs: publicationProofs,
-    partnershipInquiries: partnershipInquiries,
+    sessionChecked: Boolean(rawToken),
+    sessionValid: Boolean(session),
+    currentUser: session
+      ? {
+          uid: session.uid,
+          email: session.email,
+          name: session.name,
+          role: session.role,
+          isActive: true,
+        }
+      : null,
+    mouPartners: sortRecordsNewestFirst_(mouPartners),
+    activityGallery: sortRecordsNewestFirst_(activityGallery),
+    publicationProofs: sortRecordsNewestFirst_(publicationProofs),
+    partnershipInquiries: sortRecordsNewestFirst_(partnershipInquiries),
     spreadsheetId: ss.getId(),
     spreadsheetUrl: ss.getUrl(),
   });
+}
+
+function sortRecordsNewestFirst_(arr) {
+  arr.sort(function (a, b) {
+    var ta = String(a.createdAt || '');
+    var tb = String(b.createdAt || '');
+    if (ta !== tb) return tb > ta ? 1 : -1;
+    return (a._rowOrder || 0) - (b._rowOrder || 0);
+  });
+  for (var i = 0; i < arr.length; i++) {
+    delete arr[i]._rowOrder;
+  }
+  return arr;
+}
+
+function formatCellTimestamp_(val) {
+  if (!val) return '';
+  if (Object.prototype.toString.call(val) === '[object Date]' && !isNaN(val.getTime())) {
+    return Utilities.formatDate(val, Session.getScriptTimeZone() || 'Asia/Jakarta', 'yyyy-MM-dd HH:mm:ss');
+  }
+  return String(val);
 }
 
 function formatCellDate_(val) {
@@ -1067,8 +1133,29 @@ function formatCellDate_(val) {
 
 function extractDriveIdFromUrl_(url) {
   if (!url) return '';
-  var m = String(url).match(new RegExp('/d/([a-zA-Z0-9_-]+)'));
+  var s = String(url);
+  var m = s.match(new RegExp('/d/([a-zA-Z0-9_-]+)')) || s.match(new RegExp('[?&]id=([a-zA-Z0-9_-]+)'));
   return m ? m[1] : '';
+}
+
+function normalizeDriveImageUrl_(url) {
+  if (!url) return '';
+  var s = String(url).trim();
+  if (s.indexOf('drive.google.com') !== -1) {
+    var id = extractDriveIdFromUrl_(s);
+    if (id) return 'https://lh3.googleusercontent.com/d/' + id;
+  }
+  return s;
+}
+
+function normalizeDrivePdfUrl_(url) {
+  if (!url) return '';
+  var s = String(url).trim();
+  if (s.indexOf('drive.google.com') !== -1 && s.indexOf('/preview') === -1) {
+    var id = extractDriveIdFromUrl_(s);
+    if (id) return 'https://drive.google.com/file/d/' + id + '/preview';
+  }
+  return s;
 }
 
 // ==================== GOOGLE DRIVE HANDLERS ====================
@@ -1170,14 +1257,20 @@ function getOrCreateSpreadsheet() {
 
 function getOrInitSheet(ss, name, headers) {
   var sheet = ss.getSheetByName(name);
+  var isNew = false;
   if (!sheet) {
     sheet = ss.insertSheet(name);
+    isNew = true;
   }
   if (headers && headers.length > 0) {
-    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
-    var headerRange = sheet.getRange(1, 1, 1, headers.length);
-    headerRange.setBackground('#0F172A').setFontColor('#FFFFFF').setFontWeight('bold');
-    sheet.setFrozenRows(1);
+    var firstCell = !isNew && sheet.getLastRow() >= 1 ? String(sheet.getRange(1, 1).getValue() || '').trim() : '';
+    var colCount = !isNew ? sheet.getLastColumn() : 0;
+    if (isNew || !firstCell || colCount < headers.length) {
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+      var headerRange = sheet.getRange(1, 1, 1, headers.length);
+      headerRange.setBackground('#0F172A').setFontColor('#FFFFFF').setFontWeight('bold');
+      sheet.setFrozenRows(1);
+    }
   }
   return sheet;
 }
@@ -1248,8 +1341,7 @@ function mergeStaffSyncPreservingHashes_(ss, incomingStaffList, nowStr) {
 }
 
 function handleSyncAll(body) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
+  var lock = acquireLockOrThrow_(20000);
   try {
     var ss = getOrCreateSpreadsheet();
     ensureAllSheetsStructure(ss);
@@ -1317,8 +1409,7 @@ function handleSyncAll(body) {
 }
 
 function handleSyncStaff(body) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
+  var lock = acquireLockOrThrow_(20000);
   try {
     var ss = getOrCreateSpreadsheet();
     ensureAllSheetsStructure(ss);
@@ -1406,8 +1497,7 @@ function mapRecordToRow(collection, r, nowStr, ss) {
 }
 
 function handleUpsertRecord(body) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  var lock = acquireLockOrThrow_(15000);
   try {
     var ss = getOrCreateSpreadsheet();
     ensureAllSheetsStructure(ss);
@@ -1439,6 +1529,7 @@ function handleUpsertRecord(body) {
     }
 
     buildRekapDashboard(ss, nowStr);
+    SpreadsheetApp.flush();
 
     return jsonResponse({
       status: 'success',
@@ -1453,8 +1544,7 @@ function handleUpsertRecord(body) {
 }
 
 function handleDeleteRecord(body) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  var lock = acquireLockOrThrow_(15000);
   try {
     var ss = getOrCreateSpreadsheet();
     ensureAllSheetsStructure(ss);
@@ -1483,6 +1573,7 @@ function handleDeleteRecord(body) {
     }
 
     buildRekapDashboard(ss, nowStr);
+    SpreadsheetApp.flush();
 
     return jsonResponse({
       status: 'success',

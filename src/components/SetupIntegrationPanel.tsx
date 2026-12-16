@@ -59,9 +59,10 @@ VITE_FIREBASE_DATABASE_ID="(default)"`;
     if (!trimmed) {
       setCustomGasWebAppUrl('');
       setGasConfigured(isGasConfigured());
+      setGasUrlInput(getGasWebAppUrl());
       setTestStatus({
         type: 'ok',
-        message: 'URL kustom dihapus. Aplikasi kembali menggunakan VITE_GAS_WEBAPP_URL atau mode simulasi.',
+        message: 'URL kustom dihapus. Aplikasi kembali menggunakan URL Web App Google Apps Script bawaan sekolah.',
         hints: [],
       });
       return;
