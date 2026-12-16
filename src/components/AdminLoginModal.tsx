@@ -438,6 +438,16 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     }
   }, []);
 
+  const copyGasCode = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(GAS_CODE_GS_TEMPLATE);
+      setCopiedGasCode(true);
+      setTimeout(() => setCopiedGasCode(false), 2000);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  }, []);
+
   if (!isOpen) return null;
 
   const passwordStrength = (() => {
@@ -557,16 +567,6 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     setErrorKind('none');
     setInfoMsg('');
   };
-
-  const copyGasCode = useCallback(async () => {
-    try {
-      await navigator.clipboard.writeText(GAS_CODE_GS_TEMPLATE);
-      setCopiedGasCode(true);
-      setTimeout(() => setCopiedGasCode(false), 2000);
-    } catch {
-      // Ignore clipboard permission errors
-    }
-  }, []);
 
   const handleRecheckGas = async () => {
     setRecheckingGas(true);
