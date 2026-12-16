@@ -1,0 +1,456 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailDocId(id) {
+      return id is string && id.size() >= 5 && id.size() <= 150 && id.matches('^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasVerifiedTokenEmail() {
+      return isSignedIn() &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email is string;
+    }
+
+    function isVerifiedUser() {
+      return hasVerifiedTokenEmail() && request.auth.token.email_verified == true;
+    }
+
+    function isPrimaryAdmin() {
+      return isVerifiedUser() && request.auth.token.email.lower() == 'ahmad.heru458@guru.smk.belajar.id';
+    }
+
+    function hasRoleDoc() {
+      return exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function getRoleDoc() {
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
+    }
+
+    function isSuperAdmin() {
+      return isPrimaryAdmin() || (
+        isVerifiedUser() &&
+        hasRoleDoc() &&
+        getRoleDoc().isActive == true &&
+        getRoleDoc().role == 'admin' &&
+        getRoleDoc().email == request.auth.token.email.lower()
+      );
+    }
+
+    function isAuthorizedStaff() {
+      return isPrimaryAdmin() || (
+        hasVerifiedTokenEmail() &&
+        hasRoleDoc() &&
+        getRoleDoc().isActive == true &&
+        getRoleDoc().role in ['admin', 'humas'] &&
+        getRoleDoc().email == request.auth.token.email.lower() &&
+        (getRoleDoc().role == 'humas' || request.auth.token.email_verified == true)
+      );
+    }
+
+    function isValidDateString(val) {
+      return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidHttpUrl(val) {
+      return val is string && val.size() >= 8 && val.size() <= 500 && val.matches('^https?://.+');
+    }
+
+    function isValidOptionalUrl(val) {
+      return val is string && val.size() <= 500 && (val == '' || val.matches('^https?://.+'));
+    }
+
+    function isValidEmail(val) {
+      return val is string && val.size() >= 5 && val.size() <= 150 && val.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidMouPartner(data) {
+      return data.keys().hasAll([
+          'partnerName', 'category', 'mouNumber', 'scope',
+          'startDate', 'endDate', 'status', 'logoDriveId',
+          'logoUrl', 'pdfDriveId', 'pdfPreviewUrl',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'partnerName', 'category', 'mouNumber', 'scope',
+          'startDate', 'endDate', 'status', 'logoDriveId',
+          'logoUrl', 'pdfDriveId', 'pdfPreviewUrl',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.partnerName is string && data.partnerName.size() >= 2 && data.partnerName.size() <= 150 &&
+        data.category in ['DUDI / Perusahaan', 'Instansi Pemerintah', 'Perguruan Tinggi', 'Komunitas'] &&
+        data.mouNumber is string && data.mouNumber.size() >= 2 && data.mouNumber.size() <= 80 &&
+        data.scope is string && data.scope.size() >= 5 && data.scope.size() <= 600 &&
+        isValidDateString(data.startDate) &&
+        isValidDateString(data.endDate) &&
+        data.status in ['Aktif', 'Segera Berakhir', 'Berakhir'] &&
+        data.logoDriveId is string && data.logoDriveId.size() <= 128 &&
+        isValidOptionalUrl(data.logoUrl) &&
+        data.pdfDriveId is string && data.pdfDriveId.size() <= 128 &&
+        isValidOptionalUrl(data.pdfPreviewUrl) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128;
+    }
+
+    function isValidActivityGallery(data) {
+      return data.keys().hasAll([
+          'title', 'category', 'eventDate', 'location',
+          'description', 'images', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'title', 'category', 'eventDate', 'location',
+          'description', 'images', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
+        data.category in ['Penandatanganan MoU', 'Kunjungan Industri', 'Expo & Karier', 'Pengabdian Masyarakat', 'Lainnya'] &&
+        isValidDateString(data.eventDate) &&
+        data.location is string && data.location.size() >= 2 && data.location.size() <= 120 &&
+        data.description is string && data.description.size() >= 5 && data.description.size() <= 1000 &&
+        data.images is list && data.images.size() >= 1 && data.images.size() <= 10 &&
+        data.images[0] is map &&
+        data.images[0].keys().hasAll(['driveId', 'url']) &&
+        data.images[0].keys().hasOnly(['driveId', 'url']) &&
+        data.images[0].driveId is string && data.images[0].driveId.size() <= 128 &&
+        isValidHttpUrl(data.images[0].url) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128;
+    }
+
+    function isValidPublicationProof(data) {
+      return data.keys().hasAll([
+          'title', 'mediaName', 'publishedDate', 'articleUrl',
+          'screenshotDriveId', 'screenshotUrl', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'title', 'mediaName', 'publishedDate', 'articleUrl',
+          'screenshotDriveId', 'screenshotUrl', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 180 &&
+        data.mediaName is string && data.mediaName.size() >= 2 && data.mediaName.size() <= 100 &&
+        isValidDateString(data.publishedDate) &&
+        isValidHttpUrl(data.articleUrl) &&
+        data.screenshotDriveId is string && data.screenshotDriveId.size() <= 128 &&
+        isValidOptionalUrl(data.screenshotUrl) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128;
+    }
+
+    function isValidPartnershipInquiry(data) {
+      return data.keys().hasAll([
+          'organizationName', 'picName', 'email', 'phone',
+          'collaborationType', 'message', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'organizationName', 'picName', 'email', 'phone',
+          'collaborationType', 'message', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.organizationName is string && data.organizationName.size() >= 2 && data.organizationName.size() <= 150 &&
+        data.picName is string && data.picName.size() >= 2 && data.picName.size() <= 120 &&
+        isValidEmail(data.email) &&
+        data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 30 &&
+        data.collaborationType in [
+          'Prakerin / Magang Siswa',
+          'Guru Tamu & Kurikulum',
+          'Beasiswa & Rekrutmen',
+          'Riset & Pengabdian',
+          'Sponsor Kegiatan'
+        ] &&
+        data.message is string && data.message.size() >= 10 && data.message.size() <= 2000 &&
+        data.status in ['Baru', 'Ditinjau', 'Ditindaklanjuti', 'Selesai'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'name', 'role', 'isActive', 'assignedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'name', 'role', 'isActive', 'assignedBy', 'createdAt', 'updatedAt']) &&
+        isValidEmail(data.email) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.role in ['admin', 'humas'] &&
+        data.isActive is bool &&
+        data.assignedBy is string && data.assignedBy.size() >= 1 && data.assignedBy.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRoleInvite(data) {
+      return data.keys().hasAll(['email', 'name', 'role', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['email', 'name', 'role', 'createdBy', 'createdAt']) &&
+        isValidEmail(data.email) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.role in ['admin', 'humas'] &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidRoleRequest(data) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'requestedNote', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'name', 'requestedNote', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        isValidEmail(data.email) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.requestedNote is string && data.requestedNote.size() >= 2 && data.requestedNote.size() <= 300 &&
+        data.status in ['Menunggu', 'Disetujui', 'Ditolak'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminCredential(data) {
+      return data.keys().hasAll(['email', 'initialPassword', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'initialPassword', 'updatedBy', 'updatedAt']) &&
+        isValidEmail(data.email) &&
+        data.initialPassword is string && data.initialPassword.size() >= 6 && data.initialPassword.size() <= 128 &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // 1. MoU Partners (Public Read, Active Admin/HUMAS Write)
+    match /mou_partners/{partnerId} {
+      allow get: if isValidId(partnerId);
+      allow list: if true;
+      allow create: if isAuthorizedStaff() &&
+        isValidId(partnerId) &&
+        isValidMouPartner(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAuthorizedStaff() &&
+        isValidId(partnerId) &&
+        isValidMouPartner(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'partnerName', 'category', 'mouNumber', 'scope',
+          'startDate', 'endDate', 'status', 'logoDriveId',
+          'logoUrl', 'pdfDriveId', 'pdfPreviewUrl', 'updatedAt'
+        ]);
+      allow delete: if isAuthorizedStaff() && isValidId(partnerId);
+    }
+
+    // 2. Activity Gallery (Public Read, Active Admin/HUMAS Write)
+    match /activity_gallery/{galleryId} {
+      allow get: if isValidId(galleryId);
+      allow list: if true;
+      allow create: if isAuthorizedStaff() &&
+        isValidId(galleryId) &&
+        isValidActivityGallery(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAuthorizedStaff() &&
+        isValidId(galleryId) &&
+        isValidActivityGallery(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'category', 'eventDate', 'location',
+          'description', 'images', 'updatedAt'
+        ]);
+      allow delete: if isAuthorizedStaff() && isValidId(galleryId);
+    }
+
+    // 3. Publication Proofs (Public Read, Active Admin/HUMAS Write)
+    match /publication_proofs/{proofId} {
+      allow get: if isValidId(proofId);
+      allow list: if true;
+      allow create: if isAuthorizedStaff() &&
+        isValidId(proofId) &&
+        isValidPublicationProof(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAuthorizedStaff() &&
+        isValidId(proofId) &&
+        isValidPublicationProof(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'mediaName', 'publishedDate', 'articleUrl',
+          'screenshotDriveId', 'screenshotUrl', 'updatedAt'
+        ]);
+      allow delete: if isAuthorizedStaff() && isValidId(proofId);
+    }
+
+    // 4. Partnership Inquiries (Public Submit Only, PII Protected Active Admin/HUMAS Read & Update)
+    match /partnership_inquiries/{inquiryId} {
+      allow get: if isAuthorizedStaff() && isValidId(inquiryId);
+      allow list: if isAuthorizedStaff();
+      allow create: if isValidId(inquiryId) &&
+        isValidPartnershipInquiry(incoming()) &&
+        incoming().status == 'Baru' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAuthorizedStaff() &&
+        isValidId(inquiryId) &&
+        isValidPartnershipInquiry(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isAuthorizedStaff() && isValidId(inquiryId);
+    }
+
+    // 5. Role Assignments Directory (Managed Strictly by Verified Admin Sekolah)
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (
+        (hasVerifiedTokenEmail() && request.auth.uid == adminUid && (resource == null || existing().email == request.auth.token.email.lower())) ||
+        isSuperAdmin()
+      );
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(adminUid) &&
+        isValidAdminUser(incoming()) &&
+        incoming().email == incoming().email.lower() &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isSuperAdmin() &&
+            incoming().assignedBy == request.auth.uid &&
+            (incoming().email != 'ahmad.heru458@guru.smk.belajar.id' || isPrimaryAdmin())
+          ) ||
+          (
+            isVerifiedUser() &&
+            request.auth.uid == adminUid &&
+            incoming().email == request.auth.token.email.lower() &&
+            incoming().isActive == true &&
+            exists(/databases/$(database)/documents/role_invites/$(request.auth.token.email.lower())) &&
+            !existsAfter(/databases/$(database)/documents/role_invites/$(request.auth.token.email.lower())) &&
+            incoming().role == get(/databases/$(database)/documents/role_invites/$(request.auth.token.email.lower())).data.role &&
+            incoming().assignedBy == get(/databases/$(database)/documents/role_invites/$(request.auth.token.email.lower())).data.createdBy
+          )
+        );
+      allow update: if isSuperAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminUser(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().email == existing().email &&
+        incoming().updatedAt == request.time &&
+        !(existing().email == 'ahmad.heru458@guru.smk.belajar.id' && (incoming().role != 'admin' || incoming().isActive != true)) &&
+        (isPrimaryAdmin() || existing().role != 'admin' || (incoming().role == 'admin' && incoming().isActive == true)) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'isActive', 'assignedBy', 'updatedAt']);
+      allow delete: if isSuperAdmin() &&
+        isValidId(adminUid) &&
+        adminUid != request.auth.uid &&
+        existing().email != 'ahmad.heru458@guru.smk.belajar.id' &&
+        (isPrimaryAdmin() || existing().role != 'admin');
+    }
+
+    // 5b. Admin-Only Credential Reference (Strictly Verified Admin Sekolah, Atomically Linked to /admins/{credUid})
+    match /admin_credentials/{credUid} {
+      allow get: if isSuperAdmin() && isValidId(credUid);
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() &&
+        isValidId(credUid) &&
+        isValidAdminCredential(incoming()) &&
+        incoming().email == incoming().email.lower() &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/admins/$(credUid)) &&
+        getAfter(/databases/$(database)/documents/admins/$(credUid)).data.email == incoming().email;
+      allow update: if isSuperAdmin() &&
+        isValidId(credUid) &&
+        isValidAdminCredential(incoming()) &&
+        incoming().email == existing().email &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/admins/$(credUid)) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['initialPassword', 'updatedBy', 'updatedAt']);
+      allow delete: if isSuperAdmin() && isValidId(credUid);
+    }
+
+    // 6. Role Invites by Verified Email (Created & Managed Strictly by Admin Sekolah)
+    match /role_invites/{inviteEmail} {
+      allow get: if isValidEmailDocId(inviteEmail) && (
+        (isVerifiedUser() && request.auth.token.email.lower() == inviteEmail) ||
+        isSuperAdmin()
+      );
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() &&
+        isValidEmailDocId(inviteEmail) &&
+        inviteEmail == inviteEmail.lower() &&
+        inviteEmail != 'ahmad.heru458@guru.smk.belajar.id' &&
+        isValidRoleInvite(incoming()) &&
+        incoming().email == inviteEmail &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isSuperAdmin() &&
+        isValidEmailDocId(inviteEmail) &&
+        isValidRoleInvite(incoming()) &&
+        incoming().email == existing().email &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role']);
+      allow delete: if isValidEmailDocId(inviteEmail) && (
+        isSuperAdmin() ||
+        (isVerifiedUser() && request.auth.token.email.lower() == inviteEmail)
+      );
+    }
+
+    // 7. Role Access Requests (Submitted by Verified Signed-In Users, Approved/Rejected by Admin Sekolah)
+    match /role_requests/{requestUid} {
+      allow get: if isValidId(requestUid) && (
+        (isVerifiedUser() && request.auth.uid == requestUid) ||
+        isSuperAdmin()
+      );
+      allow list: if isSuperAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(requestUid) &&
+        request.auth.uid == requestUid &&
+        isValidRoleRequest(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email == request.auth.token.email.lower() &&
+        incoming().status == 'Menunggu' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSuperAdmin() &&
+        isValidId(requestUid) &&
+        isValidRoleRequest(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isValidId(requestUid) && (
+        isSuperAdmin() ||
+        (isVerifiedUser() && request.auth.uid == requestUid)
+      );
+    }
+  }
+}
