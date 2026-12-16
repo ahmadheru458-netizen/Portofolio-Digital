@@ -1,3 +1,14 @@
+import {
+  ActivityGallery,
+  MouPartner,
+  PartnershipInquiry,
+  PublicationProof,
+  RoleInvite,
+  RoleRequest,
+  StaffAccount,
+  StaffRole,
+} from '../types/humas';
+
 export type DriveFileFolder = 'mou_pdf' | 'partner_logos' | 'activity_gallery' | 'publication_proofs';
 
 export interface DriveUploadResult {
@@ -8,6 +19,12 @@ export interface DriveUploadResult {
   previewUrl: string;
   imageUrl: string;
   simulated?: boolean;
+}
+
+export interface GasAuthContext {
+  sessionToken?: string;
+  firebaseIdToken?: string;
+  firebaseApiKey?: string;
 }
 
 export const DEFAULT_GAS_WEBAPP_URL =
@@ -89,6 +106,9 @@ export interface GasConnectionTestResult {
   message: string;
   hints: string[];
   service?: string;
+  features?: string[];
+  supportsAuth?: boolean;
+  primaryAdminClaimed?: boolean;
   spreadsheetId?: string;
   spreadsheetUrl?: string;
 }
@@ -128,7 +148,10 @@ export function validateGasWebAppUrl(rawUrl: string): GasUrlValidationResult {
     };
   }
 
-  if (/script\.google\.com\/(?:home\/projects|d\/).*(?:\/edit)?$/i.test(cleaned) || /\/edit$/i.test(cleaned)) {
+  if (
+    /script\.google\.com\/(?:home\/projects|d\/).*(?:\/edit)?$/i.test(cleaned) ||
+    /\/edit$/i.test(cleaned)
+  ) {
     return {
       valid: false,
       normalizedUrl: cleaned,
@@ -212,6 +235,8 @@ export async function testGasConnection(rawUrl: string): Promise<GasConnectionTe
     let data: {
       status?: string;
       service?: string;
+      features?: string[];
+      primaryAdminClaimed?: boolean;
       spreadsheetId?: string;
       spreadsheetUrl?: string;
     } | null = null;
@@ -240,12 +265,17 @@ export async function testGasConnection(rawUrl: string): Promise<GasConnectionTe
           lastSyncedAt: getStoredSpreadsheetMeta()?.lastSyncedAt || '',
         });
       }
+      const features = Array.isArray(data.features) ? data.features : [];
+      const supportsAuth = features.includes('spreadsheet_auth');
       return {
         ok: true,
         reason: 'ok',
         normalizedUrl: target,
         isWorkspaceScoped: validation.isWorkspaceScoped,
         service: data.service || 'HumasLoka Google Drive & Spreadsheet Bridge',
+        features,
+        supportsAuth,
+        primaryAdminClaimed: Boolean(data.primaryAdminClaimed),
         spreadsheetId: data.spreadsheetId,
         spreadsheetUrl: data.spreadsheetUrl,
         message: `Terhubung: ${data.service || 'Google Apps Script Bridge'} siap menerima unggahan & sinkronisasi Spreadsheet.`,
@@ -264,7 +294,6 @@ export async function testGasConnection(rawUrl: string): Promise<GasConnectionTe
       ],
     };
   } catch (err) {
-    // Probe sekunder dengan mode no-cors untuk membedakan blokir CORS/redirect login vs jaringan putus
     let serverReachableOpaque = false;
     try {
       await fetch(target, {
@@ -316,26 +345,16 @@ export async function testGasConnection(rawUrl: string): Promise<GasConnectionTe
   }
 }
 
-/**
- * Mengubah Google Drive File ID menjadi URL pratinjau PDF yang valid untuk <iframe>.
- */
 export function getDrivePdfPreviewUrl(fileId: string): string {
   if (!fileId) return '';
   return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview`;
 }
 
-/**
- * Mengubah Google Drive File ID menjadi URL gambar langsung via lh3.googleusercontent.com
- * untuk menghindari blokir CORS / ORB pada tag <img> di browser modern.
- */
 export function getDriveImageViewUrl(fileId: string): string {
   if (!fileId) return '';
   return `https://lh3.googleusercontent.com/d/${encodeURIComponent(fileId)}`;
 }
 
-/**
- * Membaca berkas lokal (File) menjadi string Base64 murni (tanpa prefix data URI).
- */
 export function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -359,17 +378,13 @@ export function fileToBase64(file: File): Promise<string> {
   });
 }
 
-/**
- * Mengunggah berkas ke Google Drive melalui Google Apps Script Web App.
- * Menggunakan mode simulasi aman jika VITE_GAS_WEBAPP_URL belum dikonfigurasi
- * sehingga aplikasi tetap dapat diuji coba secara penuh di lingkungan pratinjau.
- */
 export async function uploadFileToDrive(
   file: File,
   folder: DriveFileFolder,
-  onProgress?: (percent: number, label: string) => void
+  onProgress?: (percent: number, label: string) => void,
+  authCtx?: GasAuthContext
 ): Promise<DriveUploadResult> {
-  const maxBytes = 15 * 1024 * 1024; // 15 MB batas aman payload Base64 GAS
+  const maxBytes = 15 * 1024 * 1024;
   if (file.size > maxBytes) {
     throw new Error(`Ukuran berkas "${file.name}" melebihi batas maksimal 15 MB.`);
   }
@@ -413,6 +428,7 @@ export async function uploadFileToDrive(
     fileName: file.name,
     mimeType: file.type || 'application/octet-stream',
     base64Data,
+    ...(authCtx || {}),
   };
 
   let response: Response;
@@ -420,7 +436,6 @@ export async function uploadFileToDrive(
     response = await fetch(validation.normalizedUrl, {
       method: 'POST',
       headers: {
-        // Menggunakan text/plain agar terhindar dari CORS preflight OPTIONS pada Google Apps Script
         'Content-Type': 'text/plain;charset=utf-8',
       },
       body: JSON.stringify(payload),
@@ -429,7 +444,7 @@ export async function uploadFileToDrive(
     const rawMsg = err instanceof Error ? err.message : 'Koneksi jaringan terputus';
     if (/failed to fetch|networkerror|load failed/i.test(rawMsg)) {
       throw new Error(
-        'Gagal menghubungi Google Apps Script (diblokir CORS/izin akses). Buka Pengaturan & Integrasi -> pastikan deployment Web App berakhiran /exec dengan akses "Anyone" (atau deploy via @gmail.com jika akun belajar.id membatasi akses publik).'
+        'Gagal menghubungi Google Apps Script (diblokir CORS/izin akses). Buka Pengaturan & Integrasi -> pastikan deployment Web App berakhiran /exec dengan akses "Anyone".'
       );
     }
     throw new Error(`Gagal menghubungi endpoint Google Apps Script: ${rawMsg}`);
@@ -471,10 +486,7 @@ export async function uploadFileToDrive(
   };
 }
 
-/**
- * Menghapus berkas di Google Drive via Google Apps Script (opsional saat admin menghapus entri).
- */
-export async function deleteDriveFile(fileId: string): Promise<void> {
+export async function deleteDriveFile(fileId: string, authCtx?: GasAuthContext): Promise<void> {
   if (!fileId || fileId.startsWith('sim_')) return;
   const gasUrl = getGasWebAppUrl();
   if (!gasUrl) return;
@@ -483,7 +495,7 @@ export async function deleteDriveFile(fileId: string): Promise<void> {
     await fetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action: 'delete', fileId }),
+      body: JSON.stringify({ action: 'delete', fileId, ...(authCtx || {}) }),
     });
   } catch (err) {
     console.warn('Gagal menghapus file fisik di Drive (non-blocking):', err);
@@ -504,6 +516,7 @@ export interface SpreadsheetStaffRowPayload {
   role: string;
   isActive?: boolean;
   statusLabel?: string;
+  password?: string;
 }
 
 export interface FullSpreadsheetSyncPayload {
@@ -542,7 +555,6 @@ function sanitizeSheetPayload<T>(value: T): T {
   return json ? (JSON.parse(json) as T) : value;
 }
 
-// Antrean sekuensial agar permintaan sinkronisasi ke Apps Script tidak saling berebut LockService
 let sheetSyncQueue: Promise<unknown> = Promise.resolve();
 
 function enqueueSheetSync<T>(task: () => Promise<T>): Promise<T> {
@@ -560,7 +572,6 @@ async function postGasJson(url: string, bodyObj: unknown): Promise<Response> {
       body: payloadStr,
     });
   } catch (err) {
-    // Satu kali coba ulang singkat bila koneksi jaringan sementara terganggu
     await new Promise((r) => setTimeout(r, 450));
     try {
       return await fetch(url, {
@@ -574,8 +585,333 @@ async function postGasJson(url: string, bodyObj: unknown): Promise<Response> {
   }
 }
 
+async function callGasPost<T = Record<string, unknown>>(bodyObj: unknown): Promise<T> {
+  const gasUrl = getGasWebAppUrl();
+  if (!gasUrl) {
+    throw new Error('URL Web App Google Apps Script belum dikonfigurasi.');
+  }
+  const validation = validateGasWebAppUrl(gasUrl);
+  if (!validation.valid) {
+    throw new Error(validation.error || 'URL Web App Google Apps Script tidak valid.');
+  }
+
+  let res: Response;
+  try {
+    res = await postGasJson(validation.normalizedUrl, bodyObj);
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : 'Failed to fetch';
+    if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+      throw new Error(
+        'Gagal terhubung ke Google Apps Script. Pastikan deployment Web App aktif dengan akses "Anyone".'
+      );
+    }
+    throw new Error(`Koneksi Apps Script gagal: ${raw}`);
+  }
+
+  if (!res.ok) {
+    throw new Error(`Google Apps Script mengembalikan HTTP ${res.status}.`);
+  }
+
+  let parsed: T & { status?: string; error?: string; code?: string; spreadsheetId?: string; spreadsheetUrl?: string };
+  try {
+    parsed = await res.json();
+  } catch {
+    throw new Error(
+      'Respons Google Apps Script bukan JSON valid. Pastikan Code.gs terbaru sudah di-deploy dengan akses "Anyone".'
+    );
+  }
+
+  if (parsed.spreadsheetId && parsed.spreadsheetUrl) {
+    saveStoredSpreadsheetMeta({
+      spreadsheetId: parsed.spreadsheetId,
+      spreadsheetUrl: parsed.spreadsheetUrl,
+      lastSyncedAt: getStoredSpreadsheetMeta()?.lastSyncedAt || '',
+    });
+  }
+
+  if (parsed.status === 'error') {
+    const errText = parsed.error || 'Operasi Spreadsheet gagal.';
+    if (/Data Base64 berkas tidak ditemukan/i.test(errText)) {
+      const upgradeErr = new Error(
+        'Web App Apps Script Anda masih memakai Code.gs versi lama (belum mendukung Login Spreadsheet). Salin Code.gs terbaru lalu Deploy -> Manage deployments -> Edit -> Version: New version.'
+      );
+      (upgradeErr as Error & { code?: string }).code = 'needs_code_update';
+      throw upgradeErr;
+    }
+    const err = new Error(errText);
+    (err as Error & { code?: string }).code = parsed.code;
+    throw err;
+  }
+
+  return parsed;
+}
+
+// ==================== SPREADSHEET AUTH & DATA APIS ====================
+
+export interface SpreadsheetUserSession {
+  uid: string;
+  email: string;
+  name: string;
+  role: StaffRole;
+  isActive: boolean;
+}
+
+export interface GasAuthStatusInfo {
+  checked: boolean;
+  reachable: boolean;
+  supportsAuth: boolean;
+  primaryAdminClaimed: boolean;
+  spreadsheetUrl: string;
+  error?: string;
+}
+
+export async function fetchGasAuthStatus(): Promise<GasAuthStatusInfo> {
+  const gasUrl = getGasWebAppUrl();
+  if (!gasUrl) {
+    return {
+      checked: true,
+      reachable: false,
+      supportsAuth: false,
+      primaryAdminClaimed: false,
+      spreadsheetUrl: '',
+      error: 'URL Google Apps Script belum diisi.',
+    };
+  }
+  const conn = await testGasConnection(gasUrl);
+  if (!conn.ok) {
+    return {
+      checked: true,
+      reachable: false,
+      supportsAuth: false,
+      primaryAdminClaimed: false,
+      spreadsheetUrl: getStoredSpreadsheetMeta()?.spreadsheetUrl || '',
+      error: conn.message,
+    };
+  }
+  return {
+    checked: true,
+    reachable: true,
+    supportsAuth: Boolean(conn.supportsAuth),
+    primaryAdminClaimed: Boolean(conn.primaryAdminClaimed),
+    spreadsheetUrl: conn.spreadsheetUrl || getStoredSpreadsheetMeta()?.spreadsheetUrl || '',
+  };
+}
+
+export async function loginViaSpreadsheet(
+  email: string,
+  password: string
+): Promise<{ sessionToken: string; user: SpreadsheetUserSession; spreadsheetUrl?: string }> {
+  const res = await callGasPost<{
+    status: string;
+    sessionToken: string;
+    user: SpreadsheetUserSession;
+    spreadsheetUrl?: string;
+  }>({
+    action: 'auth_login',
+    email: email.trim().toLowerCase(),
+    password,
+  });
+  return {
+    sessionToken: res.sessionToken,
+    user: res.user,
+    spreadsheetUrl: res.spreadsheetUrl,
+  };
+}
+
+export async function claimPrimaryAdminViaSpreadsheet(params: {
+  email: string;
+  password: string;
+  name?: string;
+}): Promise<{ sessionToken: string; user: SpreadsheetUserSession; spreadsheetUrl?: string }> {
+  const res = await callGasPost<{
+    status: string;
+    sessionToken: string;
+    user: SpreadsheetUserSession;
+    spreadsheetUrl?: string;
+  }>({
+    action: 'auth_claim_primary',
+    email: params.email.trim().toLowerCase(),
+    password: params.password,
+    name: params.name?.trim() || 'Admin Utama Sekolah',
+  });
+  return {
+    sessionToken: res.sessionToken,
+    user: res.user,
+    spreadsheetUrl: res.spreadsheetUrl,
+  };
+}
+
+export async function registerViaSpreadsheet(params: {
+  name: string;
+  email: string;
+  password: string;
+}): Promise<{ message: string; spreadsheetUrl?: string }> {
+  const res = await callGasPost<{
+    status: string;
+    message?: string;
+    spreadsheetUrl?: string;
+  }>({
+    action: 'auth_register',
+    name: params.name.trim(),
+    email: params.email.trim().toLowerCase(),
+    password: params.password,
+  });
+  return {
+    message:
+      res.message ||
+      'Akun berhasil dicatat ke Spreadsheet. Silakan hubungi Admin Sekolah untuk mengaktifkan role Anda.',
+    spreadsheetUrl: res.spreadsheetUrl,
+  };
+}
+
+export async function logoutViaSpreadsheet(sessionToken: string): Promise<void> {
+  if (!sessionToken) return;
+  try {
+    await callGasPost({ action: 'auth_logout', sessionToken });
+  } catch {
+    // Non-blocking
+  }
+}
+
+export interface SpreadsheetDataSnapshot {
+  mouPartners: MouPartner[];
+  activityGallery: ActivityGallery[];
+  publicationProofs: PublicationProof[];
+  partnershipInquiries: PartnershipInquiry[];
+  spreadsheetUrl?: string;
+}
+
+export async function readAllFromSpreadsheet(
+  sessionToken?: string
+): Promise<SpreadsheetDataSnapshot | null> {
+  const gasUrl = getGasWebAppUrl();
+  if (!gasUrl || !validateGasWebAppUrl(gasUrl).valid) return null;
+  try {
+    const res = await callGasPost<{
+      status: string;
+      mouPartners?: MouPartner[];
+      activityGallery?: ActivityGallery[];
+      publicationProofs?: PublicationProof[];
+      partnershipInquiries?: PartnershipInquiry[];
+      spreadsheetUrl?: string;
+    }>({
+      action: 'read_all',
+      ...(sessionToken ? { sessionToken } : {}),
+    });
+    return {
+      mouPartners: Array.isArray(res.mouPartners) ? res.mouPartners : [],
+      activityGallery: Array.isArray(res.activityGallery) ? res.activityGallery : [],
+      publicationProofs: Array.isArray(res.publicationProofs) ? res.publicationProofs : [],
+      partnershipInquiries: Array.isArray(res.partnershipInquiries) ? res.partnershipInquiries : [],
+      spreadsheetUrl: res.spreadsheetUrl,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface SpreadsheetStaffLists {
+  staffAccounts: StaffAccount[];
+  roleInvites: RoleInvite[];
+  roleRequests: RoleRequest[];
+  spreadsheetUrl?: string;
+}
+
+export async function fetchSpreadsheetStaffUsers(
+  sessionToken: string
+): Promise<SpreadsheetStaffLists> {
+  const res = await callGasPost<{
+    status: string;
+    staffAccounts?: StaffAccount[];
+    roleInvites?: RoleInvite[];
+    roleRequests?: RoleRequest[];
+    spreadsheetUrl?: string;
+  }>({
+    action: 'auth_list_users',
+    sessionToken,
+  });
+  return {
+    staffAccounts: Array.isArray(res.staffAccounts) ? res.staffAccounts : [],
+    roleInvites: Array.isArray(res.roleInvites) ? res.roleInvites : [],
+    roleRequests: Array.isArray(res.roleRequests) ? res.roleRequests : [],
+    spreadsheetUrl: res.spreadsheetUrl,
+  };
+}
+
+export async function upsertSpreadsheetStaffUser(
+  sessionToken: string,
+  payload: {
+    uid?: string;
+    name: string;
+    email: string;
+    role: StaffRole;
+    password?: string;
+    isActive?: boolean;
+  }
+): Promise<SpreadsheetStaffLists & { uid?: string }> {
+  return callGasPost({
+    action: 'auth_upsert_user',
+    sessionToken,
+    ...payload,
+  });
+}
+
+export async function updateSpreadsheetStaffUser(
+  sessionToken: string,
+  payload: {
+    uid: string;
+    email?: string;
+    name?: string;
+    role?: StaffRole;
+    isActive?: boolean;
+    password?: string;
+  }
+): Promise<SpreadsheetStaffLists> {
+  return callGasPost({
+    action: 'auth_update_user',
+    sessionToken,
+    ...payload,
+  });
+}
+
+export async function approveSpreadsheetRoleRequest(
+  sessionToken: string,
+  payload: { uid: string; email?: string; role: StaffRole }
+): Promise<SpreadsheetStaffLists> {
+  return callGasPost({
+    action: 'auth_approve_request',
+    sessionToken,
+    ...payload,
+  });
+}
+
+export async function rejectSpreadsheetRoleRequest(
+  sessionToken: string,
+  uid: string
+): Promise<SpreadsheetStaffLists> {
+  return callGasPost({
+    action: 'auth_reject_request',
+    sessionToken,
+    uid,
+  });
+}
+
+export async function deleteSpreadsheetStaffUser(
+  sessionToken: string,
+  payload: { uid?: string; email?: string }
+): Promise<SpreadsheetStaffLists> {
+  return callGasPost({
+    action: 'auth_delete_user',
+    sessionToken,
+    ...payload,
+  });
+}
+
+// ==================== SYNC & RECORD MUTATIONS ====================
+
 export async function syncAllToSpreadsheet(
-  payload: FullSpreadsheetSyncPayload
+  payload: FullSpreadsheetSyncPayload,
+  authCtx?: GasAuthContext
 ): Promise<SpreadsheetSyncResult> {
   return enqueueSheetSync(async () => {
     const gasUrl = getGasWebAppUrl();
@@ -600,15 +936,15 @@ export async function syncAllToSpreadsheet(
       response = await postGasJson(validation.normalizedUrl, {
         action: 'sync_all',
         ...payload,
+        ...(authCtx || {}),
       });
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : 'Failed to fetch';
       return {
         ok: false,
-        message:
-          /failed to fetch|networkerror|load failed/i.test(rawMsg)
-            ? 'Gagal terhubung ke Google Apps Script (blokir CORS / akses belum "Anyone"). Cek pengaturan Web App di script.google.com.'
-            : `Gagal menghubungi endpoint Google Apps Script: ${rawMsg}`,
+        message: /failed to fetch|networkerror|load failed/i.test(rawMsg)
+          ? 'Gagal terhubung ke Google Apps Script (blokir CORS / akses belum "Anyone"). Cek pengaturan Web App di script.google.com.'
+          : `Gagal menghubungi endpoint Google Apps Script: ${rawMsg}`,
       };
     }
 
@@ -668,7 +1004,8 @@ export async function syncAllToSpreadsheet(
 }
 
 export async function syncStaffSheetToSpreadsheet(
-  staffRows: SpreadsheetStaffRowPayload[]
+  staffRows: SpreadsheetStaffRowPayload[],
+  authCtx?: GasAuthContext
 ): Promise<SpreadsheetSyncMeta | null> {
   return enqueueSheetSync(async () => {
     const gasUrl = getGasWebAppUrl();
@@ -680,6 +1017,7 @@ export async function syncStaffSheetToSpreadsheet(
       const res = await postGasJson(validation.normalizedUrl, {
         action: 'sync_staff',
         staffAccounts: staffRows,
+        ...(authCtx || {}),
       });
       if (!res.ok) return null;
       const json = (await res.json()) as {
@@ -707,30 +1045,57 @@ export async function syncStaffSheetToSpreadsheet(
 export async function syncRecordToSpreadsheet(
   collection: SpreadsheetSyncCollection,
   operation: 'upsert' | 'delete',
-  data: { record?: Record<string, unknown>; id?: string }
+  data: { record?: Record<string, unknown>; id?: string; isPublicSubmit?: boolean },
+  authCtx?: GasAuthContext,
+  throwOnError = false
 ): Promise<SpreadsheetSyncMeta | null> {
   return enqueueSheetSync(async () => {
     const gasUrl = getGasWebAppUrl();
-    if (!gasUrl) return null;
+    if (!gasUrl) {
+      if (throwOnError) throw new Error('URL Google Apps Script belum diatur.');
+      return null;
+    }
 
     const validation = validateGasWebAppUrl(gasUrl);
-    if (!validation.valid) return null;
+    if (!validation.valid) {
+      if (throwOnError) throw new Error(validation.error || 'URL Apps Script tidak valid.');
+      return null;
+    }
 
     try {
       const res = await postGasJson(
         validation.normalizedUrl,
         operation === 'upsert'
-          ? { action: 'upsert_record', collection, record: data.record }
-          : { action: 'delete_record', collection, id: data.id }
+          ? {
+              action: 'upsert_record',
+              collection,
+              record: data.record,
+              ...(data.isPublicSubmit ? { isPublicSubmit: true } : {}),
+              ...(authCtx || {}),
+            }
+          : {
+              action: 'delete_record',
+              collection,
+              id: data.id,
+              ...(authCtx || {}),
+            }
       );
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (throwOnError) throw new Error(`Apps Script merespons HTTP ${res.status}.`);
+        return null;
+      }
       const json = (await res.json()) as {
         status?: string;
+        error?: string;
         spreadsheetId?: string;
         spreadsheetUrl?: string;
         syncedAt?: string;
       };
-      if (json.status === 'success' && json.spreadsheetId && json.spreadsheetUrl) {
+      if (json.status !== 'success') {
+        if (throwOnError) throw new Error(json.error || 'Gagal menyimpan data ke Spreadsheet.');
+        return null;
+      }
+      if (json.spreadsheetId && json.spreadsheetUrl) {
         const meta: SpreadsheetSyncMeta = {
           spreadsheetId: json.spreadsheetId,
           spreadsheetUrl: json.spreadsheetUrl,
@@ -739,8 +1104,8 @@ export async function syncRecordToSpreadsheet(
         saveStoredSpreadsheetMeta(meta);
         return meta;
       }
-    } catch {
-      // Non-blocking background sync
+    } catch (err) {
+      if (throwOnError) throw err;
     }
     return null;
   });

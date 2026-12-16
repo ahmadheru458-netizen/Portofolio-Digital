@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   HelpCircle,
   KeyRound,
   LogOut,
@@ -21,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { useHumas } from '../context/HumasContext';
+import { GAS_CODE_GS_TEMPLATE } from '../data/gasTemplate';
 import {
   OFFICIAL_APP_URL,
   PRIMARY_ADMIN_EMAIL,
@@ -35,7 +37,7 @@ interface AdminLoginModalProps {
   onSuccess: () => void;
 }
 
-type SavedProvider = 'google' | 'facebook' | 'email';
+type SavedProvider = 'google' | 'facebook' | 'email' | 'spreadsheet';
 
 interface SavedAccountProfile {
   email: string;
@@ -129,16 +131,22 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
 }) => {
   const {
     user,
+    authSource,
     staffRole,
     isAuthorizedStaff,
     isAccountDisabled,
     needsVerification,
     myRoleRequest,
     firestoreIssue,
+    gasAuthStatus,
+    refreshGasAuthStatus,
     loginWithEmail,
     registerWithEmail,
     loginWithGoogle,
     loginWithFacebook,
+    loginWithSpreadsheet,
+    claimPrimaryAdminSpreadsheet,
+    registerWithSpreadsheet,
     resendVerification,
     refreshUserStatus,
     requestPasswordReset,
@@ -151,6 +159,8 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   );
   const [selectedQuickProfile, setSelectedQuickProfile] = useState<SavedAccountProfile | null>(null);
   const [useOtherAccount, setUseOtherAccount] = useState(false);
+  const [loginSourceChoice, setLoginSourceChoice] = useState<'spreadsheet' | 'firebase'>('firebase');
+  const userToggledSourceRef = useRef(false);
 
   const [authMode, setAuthMode] = useState<'login' | 'register' | 'reset'>('login');
   const [name, setName] = useState('');
@@ -167,6 +177,14 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   const [desiredRole, setDesiredRole] = useState<StaffRole>('humas');
   const [signupUnitNote, setSignupUnitNote] = useState('');
 
+  // Primary admin first-run Spreadsheet claim state
+  const [claimPassword, setClaimPassword] = useState('');
+  const [showClaimPassword, setShowClaimPassword] = useState(false);
+  const [claimingPrimary, setClaimingPrimary] = useState(false);
+  const [showClaimBox, setShowClaimBox] = useState(false);
+  const [copiedGasCode, setCopiedGasCode] = useState(false);
+  const [recheckingGas, setRecheckingGas] = useState(false);
+
   const [loading, setLoading] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -177,6 +195,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     | 'email-disabled'
     | 'facebook-disabled'
     | 'different-credential'
+    | 'gas-update-needed'
   >('none');
   const [showDomainHelp, setShowDomainHelp] = useState(false);
   const [copiedDomain, setCopiedDomain] = useState(false);
@@ -209,6 +228,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setSavedProfiles(loadSavedProfiles());
+    refreshGasAuthStatus().catch(() => {});
     const syncLock = () => {
       const until = Number(window.localStorage.getItem(LOCKOUT_KEY) || '0');
       const remaining = Math.max(0, Math.ceil((until - Date.now()) / 1000));
@@ -217,17 +237,20 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     syncLock();
     const timer = window.setInterval(syncLock, 1000);
     return () => window.clearInterval(timer);
-  }, [isOpen]);
+  }, [isOpen, refreshGasAuthStatus]);
 
   // Save authenticated user profile safely to device for Facebook/Gmail-style "Masuk Cepat"
   useEffect(() => {
     if (!user || !resolvedUserEmail) return;
     const providerId = user.providerData?.[0]?.providerId || 'password';
-    const provider: SavedProvider = providerId.includes('google')
-      ? 'google'
-      : providerId.includes('facebook')
-        ? 'facebook'
-        : 'email';
+    const provider: SavedProvider =
+      authSource === 'spreadsheet' || providerId === 'spreadsheet'
+        ? 'spreadsheet'
+        : providerId.includes('google')
+          ? 'google'
+          : providerId.includes('facebook')
+            ? 'facebook'
+            : 'email';
     const roleLabel = isAuthorizedStaff
       ? staffRole === 'admin'
         ? 'Admin Sekolah'
@@ -242,7 +265,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
       lastUsedAt: Date.now(),
     });
     setSavedProfiles(updated);
-  }, [user, resolvedUserEmail, isAuthorizedStaff, staffRole]);
+  }, [user, authSource, resolvedUserEmail, isAuthorizedStaff, staffRole]);
 
   // Auto-check email verification when user switches back to this tab
   useEffect(() => {
@@ -326,6 +349,9 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
         const list = data.authorizedDomains;
         const allowed = list.some((d) => host === d || host.endsWith(`.${d}`));
         setDomainAllowed(allowed);
+        if (!allowed && !userToggledSourceRef.current) {
+          setLoginSourceChoice('spreadsheet');
+        }
         if (!allowed) {
           let officialHost = '';
           if (OFFICIAL_APP_URL) {
@@ -517,25 +543,126 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     setInfoMsg('');
   };
 
+  const copyGasCode = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(GAS_CODE_GS_TEMPLATE);
+      setCopiedGasCode(true);
+      setTimeout(() => setCopiedGasCode(false), 2000);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  }, []);
+
+  const handleRecheckGas = async () => {
+    setRecheckingGas(true);
+    setErrorMsg('');
+    setErrorKind('none');
+    try {
+      const status = await refreshGasAuthStatus();
+      if (status.supportsAuth) {
+        setInfoMsg('Google Apps Script terhubung dan fitur Login Spreadsheet sudah aktif!');
+      } else if (status.reachable) {
+        setErrorKind('gas-update-needed');
+        setErrorMsg(
+          'Web App Apps Script merespons, namun masih memakai Code.gs versi lama (belum mendukung Login Spreadsheet).'
+        );
+      } else {
+        setErrorMsg(status.error || 'Belum dapat menghubungi endpoint Google Apps Script.');
+      }
+    } finally {
+      setRecheckingGas(false);
+    }
+  };
+
+  const handleClaimPrimaryAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (claimPassword.length < 6) {
+      setErrorMsg('Kata sandi Admin Utama minimal 6 karakter.');
+      return;
+    }
+    setErrorMsg('');
+    setErrorKind('none');
+    setInfoMsg('');
+    setClaimingPrimary(true);
+    try {
+      persistRememberedEmail(PRIMARY_ADMIN_EMAIL);
+      await claimPrimaryAdminSpreadsheet(claimPassword);
+      resetFailedAttempts();
+      setClaimPassword('');
+      onSuccess();
+      onClose();
+    } catch (err) {
+      const code = (err as Error & { code?: string })?.code;
+      if (code === 'needs_code_update') setErrorKind('gas-update-needed');
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal mengaktifkan sandi Admin Utama.');
+    } finally {
+      setClaimingPrimary(false);
+    }
+  };
+
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (lockSeconds > 0) return;
     const targetEmail = selectedQuickProfile ? selectedQuickProfile.email : email;
+    const useSpreadsheet =
+      loginSourceChoice === 'spreadsheet' || selectedQuickProfile?.provider === 'spreadsheet';
     setErrorMsg('');
     setErrorKind('none');
     setInfoMsg('');
     setLoading(true);
     try {
       persistRememberedEmail(targetEmail);
-      const authorized = await loginWithEmail(targetEmail, password);
-      resetFailedAttempts();
-      if (authorized) {
-        onSuccess();
-        onClose();
+      if (useSpreadsheet) {
+        const authorized = await loginWithSpreadsheet(targetEmail, password);
+        resetFailedAttempts();
+        if (authorized) {
+          onSuccess();
+          onClose();
+        }
+        return;
+      }
+
+      try {
+        const authorized = await loginWithEmail(targetEmail, password);
+        resetFailedAttempts();
+        if (authorized) {
+          onSuccess();
+          onClose();
+        }
+      } catch (fbErr) {
+        const fbMsg = fbErr instanceof Error ? fbErr.message : String(fbErr);
+        if (
+          (fbMsg.includes('auth/unauthorized-domain') || fbMsg.includes('auth/operation-not-allowed')) &&
+          gasAuthStatus.supportsAuth
+        ) {
+          const authorized = await loginWithSpreadsheet(targetEmail, password);
+          resetFailedAttempts();
+          if (authorized) {
+            onSuccess();
+            onClose();
+          }
+          return;
+        }
+        throw fbErr;
       }
     } catch (err) {
-      recordFailedAttempt();
-      setErrorMsg(mapAuthError(err, 'email'));
+      const code = (err as Error & { code?: string })?.code;
+      if (code === 'primary_unclaimed') {
+        setShowClaimBox(true);
+        setErrorMsg(err instanceof Error ? err.message : 'Sandi Admin Utama belum diaktifkan.');
+      } else if (code === 'needs_code_update') {
+        setErrorKind('gas-update-needed');
+        setErrorMsg(err instanceof Error ? err.message : 'Perlu pembaruan Code.gs.');
+      } else {
+        recordFailedAttempt();
+        setErrorMsg(
+          useSpreadsheet
+            ? err instanceof Error
+              ? err.message
+              : 'Gagal masuk melalui Data Spreadsheet.'
+            : mapAuthError(err, 'email')
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -554,6 +681,16 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     try {
       const cleanEmail = email.trim().toLowerCase();
       const cleanName = name.trim();
+      persistRememberedEmail(cleanEmail);
+
+      if (loginSourceChoice === 'spreadsheet') {
+        const msg = await registerWithSpreadsheet(cleanName, cleanEmail, password);
+        setInfoMsg(msg);
+        setPassword('');
+        setAuthMode('login');
+        return;
+      }
+
       const rolePrefix = desiredRole === 'admin' ? 'Pengajuan Role Admin Sekolah' : 'Pengajuan Role Staf HUMAS';
       const combinedNote = signupUnitNote.trim()
         ? `${rolePrefix} — ${signupUnitNote.trim()}`
@@ -568,13 +705,35 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
         })
       );
 
-      persistRememberedEmail(cleanEmail);
-      await registerWithEmail(cleanName, cleanEmail, password);
-      setInfoMsg(
-        'Akun berhasil dibuat! Klik tautan verifikasi yang baru dikirim ke kotak masuk email Anda.'
-      );
+      try {
+        await registerWithEmail(cleanName, cleanEmail, password);
+        setInfoMsg(
+          'Akun berhasil dibuat! Klik tautan verifikasi yang baru dikirim ke kotak masuk email Anda.'
+        );
+      } catch (fbErr) {
+        const fbMsg = fbErr instanceof Error ? fbErr.message : String(fbErr);
+        if (
+          (fbMsg.includes('auth/unauthorized-domain') || fbMsg.includes('auth/operation-not-allowed')) &&
+          gasAuthStatus.supportsAuth
+        ) {
+          const msg = await registerWithSpreadsheet(cleanName, cleanEmail, password);
+          setInfoMsg(msg);
+          setPassword('');
+          setAuthMode('login');
+          return;
+        }
+        throw fbErr;
+      }
     } catch (err) {
-      setErrorMsg(mapAuthError(err, 'email'));
+      const code = (err as Error & { code?: string })?.code;
+      if (code === 'needs_code_update') {
+        setErrorKind('gas-update-needed');
+        setErrorMsg(err instanceof Error ? err.message : 'Perlu pembaruan Code.gs.');
+      } else if (loginSourceChoice === 'spreadsheet') {
+        setErrorMsg(err instanceof Error ? err.message : 'Gagal mendaftarkan akun ke Spreadsheet.');
+      } else {
+        setErrorMsg(mapAuthError(err, 'email'));
+      }
     } finally {
       setLoading(false);
     }
@@ -645,6 +804,9 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     } else if (profile.provider === 'facebook') {
       handleFacebookLogin();
     } else {
+      if (profile.provider === 'spreadsheet') {
+        setLoginSourceChoice('spreadsheet');
+      }
       setEmail(profile.email);
       setPassword('');
       setSelectedQuickProfile(profile);
@@ -1188,11 +1350,13 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                                 {profile.email}
                               </p>
                               <p className="text-[11px] font-medium text-[#0284C7] dark:text-sky-400 mt-0.5">
-                                {profile.provider === 'google'
-                                  ? 'Google'
-                                  : profile.provider === 'facebook'
-                                    ? 'Facebook'
-                                    : 'Email & Sandi'}
+                                {profile.provider === 'spreadsheet'
+                                  ? 'Data Spreadsheet'
+                                  : profile.provider === 'google'
+                                    ? 'Google'
+                                    : profile.provider === 'facebook'
+                                      ? 'Facebook'
+                                      : 'Email & Sandi'}
                                 {profile.roleLabel ? ` · ${profile.roleLabel}` : ''}
                               </p>
                             </div>
@@ -1312,7 +1476,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                   </form>
                 )}
 
-                {/* MODE 3: CLEAN FACEBOOK / MODERN EMAIL LOGIN FORM */}
+                {/* MODE 3: CLEAN FACEBOOK / MODERN EMAIL & SPREADSHEET LOGIN FORM */}
                 {!showQuickSwitcher && !selectedQuickProfile && authMode === 'login' && (
                   <div className="space-y-4">
                     {savedProfiles.length > 0 && (
@@ -1326,14 +1490,157 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                       </button>
                     )}
 
-                    {isGoogleHostedStarterProject && (
+                    {/* Source Toggle: Data Spreadsheet (berfungsi di Vercel) vs Firebase */}
+                    <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          userToggledSourceRef.current = true;
+                          setLoginSourceChoice('spreadsheet');
+                          setErrorMsg('');
+                          setErrorKind('none');
+                        }}
+                        className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                          loginSourceChoice === 'spreadsheet'
+                            ? 'bg-white dark:bg-slate-900 text-[#0F172A] dark:text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        <span>Data Spreadsheet</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          userToggledSourceRef.current = true;
+                          setLoginSourceChoice('firebase');
+                          setErrorMsg('');
+                          setErrorKind('none');
+                        }}
+                        className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                          loginSourceChoice === 'firebase'
+                            ? 'bg-white dark:bg-slate-900 text-[#0F172A] dark:text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <GoogleIcon className="w-3.5 h-3.5 shrink-0" />
+                        <span>Google / Firebase</span>
+                      </button>
+                    </div>
+
+                    {loginSourceChoice === 'spreadsheet' && (
+                      <div className="space-y-3">
+                        {gasAuthStatus.checked && !gasAuthStatus.supportsAuth && (
+                          <div className="p-3.5 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 space-y-2.5">
+                            <p className="font-bold">
+                              Perbarui Code.gs untuk Mengaktifkan Login Data Spreadsheet di Vercel
+                            </p>
+                            <p className="text-[11px] leading-relaxed">
+                              Web App Spreadsheet Anda sudah terhubung, tetapi masih memakai kode versi lama. Tempel <code className="font-mono">Code.gs</code> terbaru di <code className="font-mono">script.google.com</code> lalu pilih <strong>Deploy → Manage deployments → Edit → New version</strong>.
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={copyGasCode}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F172A] dark:bg-[#0284C7] text-white text-[11px] font-semibold cursor-pointer"
+                              >
+                                {copiedGasCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                                <span>{copiedGasCode ? 'Code.gs Disalin' : 'Salin Code.gs Terbaru'}</span>
+                              </button>
+                              <a
+                                href="https://script.google.com/"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 text-[11px] font-semibold"
+                              >
+                                <span>Buka Apps Script</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                              <button
+                                type="button"
+                                disabled={recheckingGas}
+                                onClick={handleRecheckGas}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${recheckingGas ? 'animate-spin' : ''}`} />
+                                <span>{recheckingGas ? 'Memeriksa...' : 'Cek Ulang Koneksi'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {gasAuthStatus.supportsAuth && (
+                          <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-[11px] text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-2">
+                            <span>
+                              Login Spreadsheet aktif (berfungsi di Vercel &amp; semua domain).
+                            </span>
+                            {!gasAuthStatus.primaryAdminClaimed && (
+                              <button
+                                type="button"
+                                onClick={() => setShowClaimBox((prev) => !prev)}
+                                className="font-bold underline shrink-0 cursor-pointer"
+                              >
+                                {showClaimBox ? 'Tutup Aktivasi' : 'Aktivasi Admin Perdana'}
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {gasAuthStatus.supportsAuth &&
+                          (!gasAuthStatus.primaryAdminClaimed || showClaimBox) && (
+                            <form
+                              onSubmit={handleClaimPrimaryAdmin}
+                              className="p-3.5 rounded-xl border border-sky-200 dark:border-sky-900/60 bg-sky-50/70 dark:bg-sky-950/30 space-y-2.5"
+                            >
+                              <div>
+                                <p className="text-xs font-bold text-[#0F172A] dark:text-white">
+                                  Aktivasi Sandi Admin Utama (Pertama Kali)
+                                </p>
+                                <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                                  Buat kata sandi untuk <span className="font-mono">{PRIMARY_ADMIN_EMAIL}</span> di sheet <code className="font-mono">05_Daftar_Staf_Role</code>.
+                                </p>
+                              </div>
+                              <div className="flex flex-col sm:flex-row gap-2">
+                                <div className="relative flex-1">
+                                  <input
+                                    type={showClaimPassword ? 'text' : 'password'}
+                                    required
+                                    minLength={6}
+                                    value={claimPassword}
+                                    onChange={(e) => setClaimPassword(e.target.value)}
+                                    placeholder="Buat kata sandi admin (min. 6 karakter)"
+                                    className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowClaimPassword((p) => !p)}
+                                    aria-label={showClaimPassword ? 'Sembunyikan sandi' : 'Lihat sandi'}
+                                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer"
+                                  >
+                                    {showClaimPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                  </button>
+                                </div>
+                                <button
+                                  type="submit"
+                                  disabled={claimingPrimary}
+                                  className="px-3.5 py-2 rounded-lg bg-[#0F172A] dark:bg-[#0284C7] text-white text-xs font-semibold hover:opacity-95 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                                >
+                                  {claimingPrimary ? 'Mengaktifkan...' : 'Aktifkan & Masuk'}
+                                </button>
+                              </div>
+                            </form>
+                          )}
+                      </div>
+                    )}
+
+                    {loginSourceChoice === 'firebase' && isGoogleHostedStarterProject && (
                       <div className="p-3.5 rounded-xl border border-sky-200 dark:border-sky-900/60 bg-sky-50/70 dark:bg-sky-950/30 space-y-2.5">
                         <div className="flex items-center justify-between gap-2">
                           <p className="text-xs font-bold text-[#0F172A] dark:text-white">
                             Masuk Cepat Admin &amp; Staf Sekolah
                           </p>
                           <span className="text-[11px] font-semibold text-[#0284C7] dark:text-sky-400">
-                            Aktif di AI Studio
+                            {domainAllowed === false ? 'Domain Preview AI Studio' : 'Aktif di AI Studio'}
                           </span>
                         </div>
                         <button
@@ -1430,37 +1737,45 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                         disabled={loading || lockSeconds > 0}
                         className="w-full py-2.5 px-4 rounded-xl bg-[#0F172A] dark:bg-[#0284C7] hover:opacity-95 disabled:opacity-60 text-white text-sm font-semibold transition-opacity cursor-pointer"
                       >
-                        {loading ? 'Sedang Masuk...' : 'Masuk dengan Email & Sandi'}
+                        {loading
+                          ? 'Sedang Masuk...'
+                          : loginSourceChoice === 'spreadsheet'
+                            ? 'Masuk dengan Data Spreadsheet'
+                            : 'Masuk dengan Email & Sandi'}
                       </button>
                     </form>
 
-                    <div className="relative flex items-center py-0.5">
-                      <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-                      <span className="shrink mx-3 text-[11px] text-slate-400">atau</span>
-                      <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-                    </div>
+                    {loginSourceChoice === 'firebase' && (
+                      <>
+                        <div className="relative flex items-center py-0.5">
+                          <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
+                          <span className="shrink mx-3 text-[11px] text-slate-400">atau</span>
+                          <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
+                        </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <button
-                        type="button"
-                        disabled={loading}
-                        onClick={() => handleGoogleLogin()}
-                        className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-50 dark:hover:bg-slate-800 text-[#0F172A] dark:text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
-                      >
-                        <GoogleIcon className="w-4 h-4 shrink-0" />
-                        <span>Lanjutkan Google</span>
-                      </button>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => handleGoogleLogin()}
+                            className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-50 dark:hover:bg-slate-800 text-[#0F172A] dark:text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            <GoogleIcon className="w-4 h-4 shrink-0" />
+                            <span>Lanjutkan Google</span>
+                          </button>
 
-                      <button
-                        type="button"
-                        disabled={loading}
-                        onClick={handleFacebookLogin}
-                        className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
-                      >
-                        <FacebookIcon className="w-4 h-4 shrink-0" />
-                        <span>Lanjutkan Facebook</span>
-                      </button>
-                    </div>
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={handleFacebookLogin}
+                            className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            <FacebookIcon className="w-4 h-4 shrink-0" />
+                            <span>Lanjutkan Facebook</span>
+                          </button>
+                        </div>
+                      </>
+                    )}
 
                     <div className="pt-3 border-t border-slate-100 dark:border-slate-800 text-center">
                       <button
@@ -1469,7 +1784,11 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                         className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors cursor-pointer"
                       >
                         <UserPlus className="w-4 h-4" />
-                        <span>Buat Akun Baru</span>
+                        <span>
+                          {loginSourceChoice === 'spreadsheet'
+                            ? 'Daftar Akun Baru ke Spreadsheet'
+                            : 'Buat Akun Baru'}
+                        </span>
                       </button>
                     </div>
                   </div>
@@ -1565,59 +1884,69 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                         )}
                       </div>
 
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                          Peran yang Diajukan
-                        </label>
-                        <div className="grid grid-cols-2 gap-2.5">
-                          <button
-                            type="button"
-                            onClick={() => setDesiredRole('humas')}
-                            className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
-                              desiredRole === 'humas'
-                                ? 'border-[#0284C7] bg-sky-50 dark:bg-sky-950/40'
-                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950'
-                            }`}
-                          >
-                            <p className="text-xs font-bold text-[#0F172A] dark:text-white">
-                              Staf HUMAS
-                            </p>
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                              Kelola MoU &amp; dokumentasi
-                            </p>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDesiredRole('admin')}
-                            className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
-                              desiredRole === 'admin'
-                                ? 'border-[#0284C7] bg-sky-50 dark:bg-sky-950/40'
-                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950'
-                            }`}
-                          >
-                            <p className="text-xs font-bold text-[#0F172A] dark:text-white">
-                              Admin Sekolah
-                            </p>
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                              Kelola tim &amp; pengaturan
-                            </p>
-                          </button>
+                      {loginSourceChoice === 'spreadsheet' ? (
+                        <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-[11px] text-emerald-800 dark:text-emerald-200 leading-relaxed">
+                          Pendaftaran akan langsung tercatat di sheet{' '}
+                          <code className="font-mono font-semibold">05_Daftar_Staf_Role</code> sebagai{' '}
+                          <strong>Menunggu Persetujuan</strong>. Setelah disetujui Admin Sekolah, Anda dapat langsung masuk dengan email dan kata sandi ini.
                         </div>
-                      </div>
+                      ) : (
+                        <>
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                              Peran yang Diajukan
+                            </label>
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <button
+                                type="button"
+                                onClick={() => setDesiredRole('humas')}
+                                className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                                  desiredRole === 'humas'
+                                    ? 'border-[#0284C7] bg-sky-50 dark:bg-sky-950/40'
+                                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950'
+                                }`}
+                              >
+                                <p className="text-xs font-bold text-[#0F172A] dark:text-white">
+                                  Staf HUMAS
+                                </p>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                  Kelola MoU &amp; dokumentasi
+                                </p>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDesiredRole('admin')}
+                                className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                                  desiredRole === 'admin'
+                                    ? 'border-[#0284C7] bg-sky-50 dark:bg-sky-950/40'
+                                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950'
+                                }`}
+                              >
+                                <p className="text-xs font-bold text-[#0F172A] dark:text-white">
+                                  Admin Sekolah
+                                </p>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                  Kelola tim &amp; pengaturan
+                                </p>
+                              </button>
+                            </div>
+                          </div>
 
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                          Jabatan / Catatan (Opsional)
-                        </label>
-                        <input
-                          type="text"
-                          maxLength={150}
-                          value={signupUnitNote}
-                          onChange={(e) => setSignupUnitNote(e.target.value)}
-                          placeholder="Contoh: Guru Pendamping Prakerin"
-                          className="w-full px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
-                        />
-                      </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                              Jabatan / Catatan (Opsional)
+                            </label>
+                            <input
+                              type="text"
+                              maxLength={150}
+                              value={signupUnitNote}
+                              onChange={(e) => setSignupUnitNote(e.target.value)}
+                              placeholder="Contoh: Guru Pendamping Prakerin"
+                              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                            />
+                          </div>
+                        </>
+                      )}
 
                       <button
                         type="submit"
@@ -1643,29 +1972,49 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                       <span>Kembali ke Halaman Masuk</span>
                     </button>
 
-                    <form onSubmit={handleResetPassword} className="space-y-4">
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                          Email Akun Terdaftar
-                        </label>
-                        <input
-                          type="email"
-                          required
-                          value={email}
-                          onChange={(e) => setEmail(e.target.value)}
-                          placeholder="Masukkan email akun Anda"
-                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-                        />
+                    {loginSourceChoice === 'spreadsheet' ||
+                    selectedQuickProfile?.provider === 'spreadsheet' ? (
+                      <div className="p-4 rounded-xl border border-sky-200 dark:border-sky-900/60 bg-sky-50/70 dark:bg-sky-950/30 text-xs text-slate-700 dark:text-slate-200 space-y-3 leading-relaxed">
+                        <p className="font-bold text-[#0F172A] dark:text-white">
+                          Atur Ulang Kata Sandi Akun Data Spreadsheet
+                        </p>
+                        <p>
+                          Untuk keamanan, kata sandi di Spreadsheet disimpan terenkripsi dan hanya dapat diatur ulang langsung oleh Admin Sekolah (<span className="font-mono">{PRIMARY_ADMIN_EMAIL}</span>) melalui <strong>Panel Admin → Tambah &amp; Kelola User → Atur Sandi Baru</strong>.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => switchMode('login')}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] dark:bg-[#0284C7] text-white text-xs font-semibold cursor-pointer"
+                        >
+                          <ArrowLeft className="w-3.5 h-3.5" />
+                          <span>Kembali ke Halaman Masuk</span>
+                        </button>
                       </div>
-                      <button
-                        type="submit"
-                        disabled={loading}
-                        className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#0F172A] dark:bg-[#0284C7] hover:opacity-95 disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
-                      >
-                        <KeyRound className="w-4 h-4" />
-                        <span>{loading ? 'Mengirim Tautan...' : 'Kirim Tautan Atur Ulang Sandi'}</span>
-                      </button>
-                    </form>
+                    ) : (
+                      <form onSubmit={handleResetPassword} className="space-y-4">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                            Email Akun Terdaftar
+                          </label>
+                          <input
+                            type="email"
+                            required
+                            value={email}
+                            onChange={(e) => setEmail(e.target.value)}
+                            placeholder="Masukkan email akun Anda"
+                            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={loading}
+                          className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#0F172A] dark:bg-[#0284C7] hover:opacity-95 disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+                        >
+                          <KeyRound className="w-4 h-4" />
+                          <span>{loading ? 'Mengirim Tautan...' : 'Kirim Tautan Atur Ulang Sandi'}</span>
+                        </button>
+                      </form>
+                    )}
                   </div>
                 )}
 
@@ -1677,16 +2026,51 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                       <span>{errorMsg}</span>
                     </div>
 
+                    {errorKind === 'gas-update-needed' && (
+                      <div className="pt-2 border-t border-rose-200/80 dark:border-rose-900/60 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={copyGasCode}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F172A] dark:bg-[#0284C7] text-white text-[11px] font-semibold cursor-pointer"
+                        >
+                          {copiedGasCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          <span>{copiedGasCode ? 'Code.gs Disalin' : 'Salin Code.gs Terbaru'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={recheckingGas}
+                          onClick={handleRecheckGas}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-800 text-[11px] font-semibold cursor-pointer"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${recheckingGas ? 'animate-spin' : ''}`} />
+                          <span>Cek Ulang Koneksi</span>
+                        </button>
+                      </div>
+                    )}
+
                     {(errorKind === 'unauthorized-domain' ||
                       errorKind === 'email-disabled' ||
                       errorKind === 'facebook-disabled') && (
                       <div className="pt-2 border-t border-rose-200/80 dark:border-rose-900/60 space-y-2 text-[11px] text-rose-800 dark:text-rose-200">
                         <p className="leading-relaxed">
                           {isGoogleHostedStarterProject
-                            ? `Aplikasi saat ini memakai proyek Firebase bawaan AI Studio. Untuk mengaktifkan Email/Password, Facebook, atau domain luar (${currentHostname}), hubungkan proyek Firebase milik sendiri via Environment Variables Vercel atau AI Studio.`
+                            ? `Aplikasi saat ini memakai proyek Firebase bawaan AI Studio. Gunakan tab "Data Spreadsheet" untuk masuk dari domain ${currentHostname}, atau hubungkan proyek Firebase milik sekolah Anda sendiri.`
                             : `Buka Firebase Console Anda untuk mengaktifkan provider login ini dan menambahkan "${currentHostname}" ke Authorized domains.`}
                         </p>
                         <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              userToggledSourceRef.current = true;
+                              setLoginSourceChoice('spreadsheet');
+                              setErrorMsg('');
+                              setErrorKind('none');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold cursor-pointer"
+                          >
+                            <FileSpreadsheet className="w-3.5 h-3.5" />
+                            <span>Gunakan Login Data Spreadsheet</span>
+                          </button>
                           {(errorKind === 'email-disabled' || errorKind === 'facebook-disabled') && (
                             <button
                               type="button"

@@ -114,8 +114,15 @@ VITE_FIREBASE_DATABASE_ID="(default)"`;
       setGasConfigured(true);
       setTestStatus({
         type: 'ok',
-        message: `${result.message} URL otomatis disimpan pada browser ini.`,
-        hints: [],
+        message: result.supportsAuth
+          ? `${result.message} Login & Database Spreadsheet aktif penuh untuk Vercel dan semua domain.`
+          : `${result.message} Catatan: Versi Code.gs ini belum mendukung Login Spreadsheet (spreadsheet_auth). Salin Code.gs terbaru di bawah lalu Deploy New version.`,
+        hints: result.supportsAuth
+          ? []
+          : [
+              'Salin kode terbaru pada kotak "Kode Google Apps Script" di bawah ini.',
+              'Tempel ke script.google.com, lalu klik Deploy → Manage deployments → Edit → New version → Deploy.',
+            ],
         checkUrl: result.normalizedUrl,
       });
     } else {
@@ -194,7 +201,7 @@ VITE_FIREBASE_DATABASE_ID="(default)"`;
             className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-[#0F172A] dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
           >
             <Database className="w-4 h-4 text-[#0284C7]" />
-            <span>{seeding ? 'Memuat...' : 'Muat Data Contoh ke Firestore'}</span>
+            <span>{seeding ? 'Memuat...' : 'Muat Data Contoh ke Database'}</span>
           </button>
         </div>
 

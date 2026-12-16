@@ -30,6 +30,7 @@ import {
   FirestoreHealthResult,
   OperationType,
   PRIMARY_ADMIN_EMAIL,
+  activeFirebaseConfig,
   auth,
   checkFirestoreHealth,
   db,
@@ -57,14 +58,42 @@ import {
   INITIAL_PUBLICATION_PROOFS,
 } from '../data/seedData';
 import {
+  DriveFileFolder,
+  DriveUploadResult,
+  GasAuthContext,
+  GasAuthStatusInfo,
+  SpreadsheetStaffLists,
   SpreadsheetStaffRowPayload,
   SpreadsheetSyncResult,
+  SpreadsheetUserSession,
+  approveSpreadsheetRoleRequest,
+  claimPrimaryAdminViaSpreadsheet,
   deleteDriveFile,
+  deleteSpreadsheetStaffUser,
+  fetchGasAuthStatus,
+  fetchSpreadsheetStaffUsers,
   getStoredSpreadsheetMeta,
+  loginViaSpreadsheet,
+  logoutViaSpreadsheet,
+  readAllFromSpreadsheet,
+  registerViaSpreadsheet,
+  rejectSpreadsheetRoleRequest,
   syncAllToSpreadsheet,
   syncRecordToSpreadsheet,
   syncStaffSheetToSpreadsheet,
+  updateSpreadsheetStaffUser,
+  uploadFileToDrive,
+  upsertSpreadsheetStaffUser,
 } from '../utils/driveUploader';
+
+export interface PortalUser {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  photoURL: string | null;
+  emailVerified: boolean;
+  providerData?: Array<{ providerId?: string | null; email?: string | null }>;
+}
 
 interface HumasContextValue {
   // Theme
@@ -72,19 +101,25 @@ interface HumasContextValue {
   toggleDark: () => void;
 
   // Auth & RBAC
-  user: User | null;
+  user: PortalUser | null;
+  authSource: 'firebase' | 'spreadsheet' | null;
   authReady: boolean;
   staffRole: StaffRole | null;
-  isPrimaryAdmin: boolean; // True only for verified Primary Admin email
-  isAdmin: boolean; // True only for verified active role === 'admin'
-  isAuthorizedStaff: boolean; // True for active 'admin' or 'humas'
+  isPrimaryAdmin: boolean;
+  isAdmin: boolean;
+  isAuthorizedStaff: boolean;
   isAccountDisabled: boolean;
   needsVerification: boolean;
   myRoleRequest: RoleRequest | null;
+  gasAuthStatus: GasAuthStatusInfo;
+  refreshGasAuthStatus: () => Promise<GasAuthStatusInfo>;
   loginWithEmail: (email: string, password: string) => Promise<boolean>;
   registerWithEmail: (name: string, email: string, password: string) => Promise<void>;
   loginWithGoogle: (loginHint?: string) => Promise<boolean>;
   loginWithFacebook: () => Promise<boolean>;
+  loginWithSpreadsheet: (email: string, password: string) => Promise<boolean>;
+  claimPrimaryAdminSpreadsheet: (password: string, name?: string) => Promise<boolean>;
+  registerWithSpreadsheet: (name: string, email: string, password: string) => Promise<string>;
   resendVerification: () => Promise<void>;
   refreshUserStatus: () => Promise<boolean>;
   requestPasswordReset: (email: string) => Promise<void>;
@@ -109,6 +144,13 @@ interface HumasContextValue {
   adminCredentials: Record<string, AdminCredential>;
   roleInvites: RoleInvite[];
   roleRequests: RoleRequest[];
+
+  // Drive Upload Helper (forwards active Firebase or Spreadsheet auth)
+  uploadAssetToDrive: (
+    file: File,
+    folder: DriveFileFolder,
+    onProgress?: (percent: number, label: string) => void
+  ) => Promise<DriveUploadResult>;
 
   // Content Mutations (Admin & HUMAS)
   saveMouPartner: (
@@ -203,11 +245,11 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const toggleDark = () => setIsDark((prev) => !prev);
 
-  // Auth & RBAC state
-  const [user, setUser] = useState<User | null>(null);
+  // Firebase Auth & RBAC state
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [roleReady, setRoleReady] = useState(false);
-  const [staffRole, setStaffRole] = useState<StaffRole | null>(null);
+  const [firebaseStaffRole, setFirebaseStaffRole] = useState<StaffRole | null>(null);
   const [isAccountDisabled, setIsAccountDisabled] = useState(false);
   const [myRoleRequest, setMyRoleRequest] = useState<RoleRequest | null>(null);
   const [firestoreConnected, setFirestoreConnected] = useState(true);
@@ -217,6 +259,18 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [, setUserRevision] = useState(0);
   const bootstrapInFlightRef = useRef<Record<string, Promise<boolean>>>({});
   const resolveRoleInFlightRef = useRef<Record<string, Promise<boolean>>>({});
+
+  // Spreadsheet Auth state (session token strictly held in React memory / ref, never persisted in web storage)
+  const [sheetUser, setSheetUser] = useState<SpreadsheetUserSession | null>(null);
+  const [sheetSessionToken, setSheetSessionToken] = useState<string>('');
+  const sheetSessionTokenRef = useRef<string>('');
+  const [gasAuthStatus, setGasAuthStatus] = useState<GasAuthStatusInfo>({
+    checked: false,
+    reachable: false,
+    supportsAuth: false,
+    primaryAdminClaimed: false,
+    spreadsheetUrl: getStoredSpreadsheetMeta()?.spreadsheetUrl || '',
+  });
 
   const reportListenerError = useCallback(
     (error: unknown, operationType: OperationType, path: string | null) => {
@@ -248,6 +302,33 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     []
   );
 
+  const refreshGasAuthStatus = useCallback(async (): Promise<GasAuthStatusInfo> => {
+    const info = await fetchGasAuthStatus();
+    setGasAuthStatus(info);
+    if (info.spreadsheetUrl) {
+      setSpreadsheetUrl(info.spreadsheetUrl);
+    }
+    return info;
+  }, []);
+
+  const getGasAuthContext = useCallback(async (): Promise<GasAuthContext | undefined> => {
+    if (sheetSessionTokenRef.current) {
+      return { sessionToken: sheetSessionTokenRef.current };
+    }
+    if (auth.currentUser) {
+      try {
+        const firebaseIdToken = await auth.currentUser.getIdToken();
+        return {
+          firebaseIdToken,
+          firebaseApiKey: activeFirebaseConfig.apiKey,
+        };
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }, []);
+
   useEffect(() => {
     checkFirestoreHealth().then((health) => {
       setFirestoreHealth(health);
@@ -256,32 +337,33 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setFirestoreIssue(health.message);
       }
     });
-  }, []);
+    refreshGasAuthStatus().catch(() => {});
+  }, [refreshGasAuthStatus]);
 
-  const resolveUserRole = useCallback(async (firebaseUser: User | null): Promise<boolean> => {
-    if (!firebaseUser) {
-      setStaffRole(null);
+  const resolveUserRole = useCallback(async (fbUser: User | null): Promise<boolean> => {
+    if (!fbUser) {
+      setFirebaseStaffRole(null);
       setIsAccountDisabled(false);
       setMyRoleRequest(null);
       setRoleReady(true);
       return false;
     }
 
-    const existingPromise = resolveRoleInFlightRef.current[firebaseUser.uid];
+    const existingPromise = resolveRoleInFlightRef.current[fbUser.uid];
     if (existingPromise) {
       return existingPromise;
     }
 
     const normalizedEmail = (
-      firebaseUser.email ||
-      firebaseUser.providerData?.find((p) => Boolean(p?.email))?.email ||
+      fbUser.email ||
+      fbUser.providerData?.find((p) => Boolean(p?.email))?.email ||
       ''
     )
       .trim()
       .toLowerCase();
 
     if (!normalizedEmail) {
-      setStaffRole(null);
+      setFirebaseStaffRole(null);
       setIsAccountDisabled(false);
       setMyRoleRequest(null);
       setRoleReady(true);
@@ -289,182 +371,178 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const task = (async (): Promise<boolean> => {
-
-    try {
-      const roleRef = doc(db, 'admins', firebaseUser.uid);
-      let roleSnap: Awaited<ReturnType<typeof getDoc>> | null = null;
       try {
-        roleSnap = await getDoc(roleRef);
-      } catch (readErr) {
-        const readMsg = readErr instanceof Error ? readErr.message : String(readErr);
-        if (readMsg.toLowerCase().includes('not-found') || readMsg.toLowerCase().includes('offline')) {
-          setFirestoreIssue(
-            'Database Firestore belum tersedia atau koneksi sedang offline. Periksa konfigurasi Firebase Anda.'
-          );
-        }
-        roleSnap = null;
-      }
-
-      if (roleSnap && roleSnap.exists()) {
-        const data = roleSnap.data() as Omit<StaffAccount, 'uid'>;
-        const recordEmail = (data.email || '').trim().toLowerCase();
-        if (normalizedEmail === PRIMARY_ADMIN_EMAIL && firebaseUser.emailVerified) {
-          if (data.role !== 'admin' || data.isActive !== true) {
-            const rawName = (data.name || firebaseUser.displayName || 'Admin Utama Sekolah').trim().slice(0, 100);
-            updateDoc(roleRef, {
-              name: rawName.length >= 2 ? rawName : 'Admin Utama Sekolah',
-              role: 'admin',
-              isActive: true,
-              assignedBy: firebaseUser.uid,
-              updatedAt: serverTimestamp(),
-            }).catch((err) => console.error('Gagal menyinkronkan role Admin Utama:', err));
-          }
-          setStaffRole('admin');
-          setIsAccountDisabled(false);
-          setMyRoleRequest(null);
-          return true;
-        }
-        if (recordEmail && recordEmail !== normalizedEmail) {
-          setStaffRole(null);
-          setIsAccountDisabled(false);
-          setMyRoleRequest(null);
-          return false;
-        }
-        if (data.isActive === false) {
-          setStaffRole(null);
-          setIsAccountDisabled(true);
-          setMyRoleRequest(null);
-          return false;
-        }
-        if (data.role === 'admin' && !firebaseUser.emailVerified) {
-          setStaffRole(null);
-          setIsAccountDisabled(false);
-          setMyRoleRequest(null);
-          return false;
-        }
-        const resolvedRole: StaffRole = data.role === 'admin' ? 'admin' : 'humas';
-        setStaffRole(resolvedRole);
-        setIsAccountDisabled(false);
-        setMyRoleRequest(null);
-        return true;
-      }
-
-      if (!firebaseUser.emailVerified) {
-        setStaffRole(null);
-        setIsAccountDisabled(false);
-        setMyRoleRequest(null);
-        return false;
-      }
-
-      // Primary admin bootstrap if record doesn't exist yet (verified email required)
-      if (normalizedEmail === PRIMARY_ADMIN_EMAIL) {
-        const key = firebaseUser.uid;
-        const rawAdminName = (firebaseUser.displayName || 'Admin Utama Sekolah').trim().slice(0, 100);
-        const safeAdminName = rawAdminName.length >= 2 ? rawAdminName : 'Admin Utama Sekolah';
-        if (!bootstrapInFlightRef.current[key]) {
-          bootstrapInFlightRef.current[key] = setDoc(roleRef, {
-            email: normalizedEmail,
-            name: safeAdminName,
-            role: 'admin',
-            isActive: true,
-            assignedBy: firebaseUser.uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          })
-            .then(() => {
-              setFirestoreIssue('');
-              return true;
-            })
-            .catch((err) => {
-              const errMsg = err instanceof Error ? err.message : String(err);
-              console.error('Bootstrap Admin Utama gagal:', errMsg);
-              if (errMsg.toLowerCase().includes('permission') || errMsg.toLowerCase().includes('insufficient')) {
-                setFirestoreIssue(
-                  'Aturan keamanan Firestore (firestore.rules) belum diterapkan pada proyek Firebase ini, sehingga profil Admin Utama belum dapat ditulis.'
-                );
-              }
-              return false;
-            })
-            .finally(() => {
-              delete bootstrapInFlightRef.current[key];
-            });
-        }
-        await bootstrapInFlightRef.current[key];
-        setStaffRole('admin');
-        setIsAccountDisabled(false);
-        setMyRoleRequest(null);
-        setRoleReady(true);
-        return true;
-      }
-
-      // Check if Admin pre-authorized this email via role_invites
-      if (normalizedEmail) {
+        const roleRef = doc(db, 'admins', fbUser.uid);
+        let roleSnap: Awaited<ReturnType<typeof getDoc>> | null = null;
         try {
-          const inviteRef = doc(db, 'role_invites', normalizedEmail);
-          const inviteSnap = await getDoc(inviteRef);
-          if (inviteSnap.exists()) {
-            const invite = inviteSnap.data() as RoleInvite;
-            const rawInviteName = (
-              invite.name ||
-              firebaseUser.displayName ||
-              normalizedEmail.split('@')[0] ||
-              'Staf Sekolah'
-            )
-              .trim()
-              .slice(0, 100);
-            const safeInviteName = rawInviteName.length >= 2 ? rawInviteName : 'Staf Sekolah';
-            const batch = writeBatch(db);
-            batch.set(roleRef, {
-              email: normalizedEmail,
-              name: safeInviteName,
-              role: invite.role,
-              isActive: true,
-              assignedBy: invite.createdBy,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-            batch.delete(inviteRef);
-            batch.delete(doc(db, 'role_requests', firebaseUser.uid));
-            await batch.commit();
-            setStaffRole(invite.role);
+          roleSnap = await getDoc(roleRef);
+        } catch (readErr) {
+          const readMsg = readErr instanceof Error ? readErr.message : String(readErr);
+          if (readMsg.toLowerCase().includes('not-found') || readMsg.toLowerCase().includes('offline')) {
+            setFirestoreIssue(
+              'Database Firestore belum tersedia atau koneksi sedang offline. Periksa konfigurasi Firebase Anda.'
+            );
+          }
+          roleSnap = null;
+        }
+
+        if (roleSnap && roleSnap.exists()) {
+          const data = roleSnap.data() as Omit<StaffAccount, 'uid'>;
+          const recordEmail = (data.email || '').trim().toLowerCase();
+          if (normalizedEmail === PRIMARY_ADMIN_EMAIL && fbUser.emailVerified) {
+            if (data.role !== 'admin' || data.isActive !== true) {
+              const rawName = (data.name || fbUser.displayName || 'Admin Utama Sekolah').trim().slice(0, 100);
+              updateDoc(roleRef, {
+                name: rawName.length >= 2 ? rawName : 'Admin Utama Sekolah',
+                role: 'admin',
+                isActive: true,
+                assignedBy: fbUser.uid,
+                updatedAt: serverTimestamp(),
+              }).catch((err) => console.error('Gagal menyinkronkan role Admin Utama:', err));
+            }
+            setFirebaseStaffRole('admin');
             setIsAccountDisabled(false);
             setMyRoleRequest(null);
             return true;
           }
-        } catch (err) {
-          console.error('Gagal mengklaim undangan role:', err);
+          if (recordEmail && recordEmail !== normalizedEmail) {
+            setFirebaseStaffRole(null);
+            setIsAccountDisabled(false);
+            setMyRoleRequest(null);
+            return false;
+          }
+          if (data.isActive === false) {
+            setFirebaseStaffRole(null);
+            setIsAccountDisabled(true);
+            setMyRoleRequest(null);
+            return false;
+          }
+          if (data.role === 'admin' && !fbUser.emailVerified) {
+            setFirebaseStaffRole(null);
+            setIsAccountDisabled(false);
+            setMyRoleRequest(null);
+            return false;
+          }
+          const resolvedRole: StaffRole = data.role === 'admin' ? 'admin' : 'humas';
+          setFirebaseStaffRole(resolvedRole);
+          setIsAccountDisabled(false);
+          setMyRoleRequest(null);
+          return true;
         }
-      }
 
-      // Check existing role request if user already asked for access
-      try {
-        const reqSnap = await getDoc(doc(db, 'role_requests', firebaseUser.uid));
-        if (reqSnap.exists()) {
-          setMyRoleRequest(reqSnap.data() as RoleRequest);
-        } else {
+        if (!fbUser.emailVerified) {
+          setFirebaseStaffRole(null);
+          setIsAccountDisabled(false);
+          setMyRoleRequest(null);
+          return false;
+        }
+
+        if (normalizedEmail === PRIMARY_ADMIN_EMAIL) {
+          const key = fbUser.uid;
+          const rawAdminName = (fbUser.displayName || 'Admin Utama Sekolah').trim().slice(0, 100);
+          const safeAdminName = rawAdminName.length >= 2 ? rawAdminName : 'Admin Utama Sekolah';
+          if (!bootstrapInFlightRef.current[key]) {
+            bootstrapInFlightRef.current[key] = setDoc(roleRef, {
+              email: normalizedEmail,
+              name: safeAdminName,
+              role: 'admin',
+              isActive: true,
+              assignedBy: fbUser.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+              .then(() => {
+                setFirestoreIssue('');
+                return true;
+              })
+              .catch((err) => {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                console.error('Bootstrap Admin Utama gagal:', errMsg);
+                if (errMsg.toLowerCase().includes('permission') || errMsg.toLowerCase().includes('insufficient')) {
+                  setFirestoreIssue(
+                    'Aturan keamanan Firestore (firestore.rules) belum diterapkan pada proyek Firebase ini, sehingga profil Admin Utama belum dapat ditulis.'
+                  );
+                }
+                return false;
+              })
+              .finally(() => {
+                delete bootstrapInFlightRef.current[key];
+              });
+          }
+          await bootstrapInFlightRef.current[key];
+          setFirebaseStaffRole('admin');
+          setIsAccountDisabled(false);
+          setMyRoleRequest(null);
+          setRoleReady(true);
+          return true;
+        }
+
+        if (normalizedEmail) {
+          try {
+            const inviteRef = doc(db, 'role_invites', normalizedEmail);
+            const inviteSnap = await getDoc(inviteRef);
+            if (inviteSnap.exists()) {
+              const invite = inviteSnap.data() as RoleInvite;
+              const rawInviteName = (
+                invite.name ||
+                fbUser.displayName ||
+                normalizedEmail.split('@')[0] ||
+                'Staf Sekolah'
+              )
+                .trim()
+                .slice(0, 100);
+              const safeInviteName = rawInviteName.length >= 2 ? rawInviteName : 'Staf Sekolah';
+              const batch = writeBatch(db);
+              batch.set(roleRef, {
+                email: normalizedEmail,
+                name: safeInviteName,
+                role: invite.role,
+                isActive: true,
+                assignedBy: invite.createdBy,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              batch.delete(inviteRef);
+              batch.delete(doc(db, 'role_requests', fbUser.uid));
+              await batch.commit();
+              setFirebaseStaffRole(invite.role);
+              setIsAccountDisabled(false);
+              setMyRoleRequest(null);
+              return true;
+            }
+          } catch (err) {
+            console.error('Gagal mengklaim undangan role:', err);
+          }
+        }
+
+        try {
+          const reqSnap = await getDoc(doc(db, 'role_requests', fbUser.uid));
+          if (reqSnap.exists()) {
+            setMyRoleRequest(reqSnap.data() as RoleRequest);
+          } else {
+            setMyRoleRequest(null);
+          }
+        } catch {
           setMyRoleRequest(null);
         }
-      } catch {
-        setMyRoleRequest(null);
-      }
 
-      setStaffRole(null);
-      setIsAccountDisabled(false);
-      setRoleReady(true);
-      return false;
-    } catch {
-      const fallbackAdmin =
-        normalizedEmail === PRIMARY_ADMIN_EMAIL && firebaseUser.emailVerified;
-      setStaffRole(fallbackAdmin ? 'admin' : null);
-      setIsAccountDisabled(false);
-      return fallbackAdmin;
-    } finally {
-      setRoleReady(true);
-      delete resolveRoleInFlightRef.current[firebaseUser.uid];
-    }
+        setFirebaseStaffRole(null);
+        setIsAccountDisabled(false);
+        setRoleReady(true);
+        return false;
+      } catch {
+        const fallbackAdmin =
+          normalizedEmail === PRIMARY_ADMIN_EMAIL && fbUser.emailVerified;
+        setFirebaseStaffRole(fallbackAdmin ? 'admin' : null);
+        setIsAccountDisabled(false);
+        return fallbackAdmin;
+      } finally {
+        setRoleReady(true);
+        delete resolveRoleInFlightRef.current[fbUser.uid];
+      }
     })();
 
-    resolveRoleInFlightRef.current[firebaseUser.uid] = task;
+    resolveRoleInFlightRef.current[fbUser.uid] = task;
     return task;
   }, []);
 
@@ -474,11 +552,11 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
     const unsubscribe = onAuthStateChanged(
       auth,
-      async (firebaseUser) => {
+      async (fbUser) => {
         setRoleReady(false);
-        setUser(firebaseUser);
+        setFirebaseUser(fbUser);
         try {
-          await resolveUserRole(firebaseUser);
+          await resolveUserRole(fbUser);
         } finally {
           setRoleReady(true);
           setAuthReady(true);
@@ -486,8 +564,8 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       },
       (err) => {
         console.error('Auth listener error:', err);
-        setUser(null);
-        setStaffRole(null);
+        setFirebaseUser(null);
+        setFirebaseStaffRole(null);
         setRoleReady(true);
         setAuthReady(true);
       }
@@ -495,21 +573,21 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return unsubscribe;
   }, [resolveUserRole]);
 
-  // Live role watcher for logged-in staff so role edits or revocations take effect immediately
+  // Live role watcher for logged-in Firebase staff
   useEffect(() => {
-    if (!authReady || !roleReady || !user) return;
+    if (!authReady || !roleReady || !firebaseUser) return;
     const unsubRole = onSnapshot(
-      doc(db, 'admins', user.uid),
+      doc(db, 'admins', firebaseUser.uid),
       (snap) => {
         const normalizedEmail = (
-          user.email ||
-          user.providerData?.find((p) => Boolean(p?.email))?.email ||
+          firebaseUser.email ||
+          firebaseUser.providerData?.find((p) => Boolean(p?.email))?.email ||
           ''
         )
           .trim()
           .toLowerCase();
-        if (normalizedEmail === PRIMARY_ADMIN_EMAIL && user.emailVerified) {
-          setStaffRole('admin');
+        if (normalizedEmail === PRIMARY_ADMIN_EMAIL && firebaseUser.emailVerified) {
+          setFirebaseStaffRole('admin');
           setIsAccountDisabled(false);
           return;
         }
@@ -517,22 +595,22 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const data = snap.data() as Omit<StaffAccount, 'uid'>;
           const recordEmail = (data.email || '').trim().toLowerCase();
           if (recordEmail && recordEmail !== normalizedEmail) {
-            setStaffRole(null);
+            setFirebaseStaffRole(null);
             setIsAccountDisabled(false);
             return;
           }
           if (data.isActive === false) {
-            setStaffRole(null);
+            setFirebaseStaffRole(null);
             setIsAccountDisabled(true);
-          } else if (data.role === 'admin' && !user.emailVerified) {
-            setStaffRole(null);
+          } else if (data.role === 'admin' && !firebaseUser.emailVerified) {
+            setFirebaseStaffRole(null);
             setIsAccountDisabled(false);
           } else {
-            setStaffRole(data.role === 'admin' ? 'admin' : 'humas');
+            setFirebaseStaffRole(data.role === 'admin' ? 'admin' : 'humas');
             setIsAccountDisabled(false);
           }
         } else {
-          setStaffRole(null);
+          setFirebaseStaffRole(null);
           setIsAccountDisabled(false);
         }
       },
@@ -541,7 +619,36 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     );
     return unsubRole;
-  }, [authReady, roleReady, user]);
+  }, [authReady, roleReady, firebaseUser]);
+
+  // Unified auth derivation (Firebase or Spreadsheet)
+  const authSource: 'firebase' | 'spreadsheet' | null = firebaseUser
+    ? 'firebase'
+    : sheetUser && sheetSessionToken
+      ? 'spreadsheet'
+      : null;
+
+  const user: PortalUser | null = useMemo(() => {
+    if (firebaseUser) return firebaseUser;
+    if (sheetUser && sheetSessionToken) {
+      return {
+        uid: sheetUser.uid,
+        email: sheetUser.email,
+        displayName: sheetUser.name,
+        photoURL: null,
+        emailVerified: true,
+        providerData: [{ providerId: 'spreadsheet', email: sheetUser.email }],
+      };
+    }
+    return null;
+  }, [firebaseUser, sheetUser, sheetSessionToken]);
+
+  const staffRole: StaffRole | null =
+    authSource === 'spreadsheet'
+      ? sheetUser?.isActive
+        ? sheetUser.role
+        : null
+      : firebaseStaffRole;
 
   const currentUserEmail = (
     user?.email ||
@@ -550,30 +657,37 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   )
     .trim()
     .toLowerCase();
+
   const isPrimaryAdmin = Boolean(
     user && user.emailVerified && currentUserEmail === PRIMARY_ADMIN_EMAIL
   );
   const isAdmin = Boolean(
     user &&
       !isAccountDisabled &&
-      (isPrimaryAdmin || (staffRole === 'admin' && user.emailVerified))
+      (authSource === 'spreadsheet'
+        ? staffRole === 'admin'
+        : isPrimaryAdmin || (staffRole === 'admin' && user.emailVerified))
   );
   const isAuthorizedStaff = Boolean(
     user && !isAccountDisabled && (isAdmin || staffRole === 'humas')
   );
   const needsVerification = Boolean(
-    user && !user.emailVerified && !isAuthorizedStaff && !isAccountDisabled
+    authSource === 'firebase' &&
+      user &&
+      !user.emailVerified &&
+      !isAuthorizedStaff &&
+      !isAccountDisabled
   );
 
-  // Collections state
+  // Collections state (Firestore)
   const [liveMou, setLiveMou] = useState<MouPartner[]>([]);
   const [liveGallery, setLiveGallery] = useState<ActivityGallery[]>([]);
   const [livePublications, setLivePublications] = useState<PublicationProof[]>([]);
   const [liveInquiries, setLiveInquiries] = useState<PartnershipInquiry[]>([]);
-  const [staffAccounts, setStaffAccounts] = useState<StaffAccount[]>([]);
+  const [fbStaffAccounts, setFbStaffAccounts] = useState<StaffAccount[]>([]);
   const [adminCredentials, setAdminCredentials] = useState<Record<string, AdminCredential>>({});
-  const [roleInvites, setRoleInvites] = useState<RoleInvite[]>([]);
-  const [roleRequests, setRoleRequests] = useState<RoleRequest[]>([]);
+  const [fbRoleInvites, setFbRoleInvites] = useState<RoleInvite[]>([]);
+  const [fbRoleRequests, setFbRoleRequests] = useState<RoleRequest[]>([]);
   const [dismissedDemoIds, setDismissedDemoIds] = useState<Record<string, boolean>>({});
   const [loadedFlags, setLoadedFlags] = useState({
     mou: false,
@@ -581,7 +695,58 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     pubs: false,
   });
 
-  // Public real-time listeners
+  // Collections state (Spreadsheet)
+  const [sheetDataLoaded, setSheetDataLoaded] = useState(false);
+  const [sheetMou, setSheetMou] = useState<MouPartner[]>([]);
+  const [sheetGallery, setSheetGallery] = useState<ActivityGallery[]>([]);
+  const [sheetPublications, setSheetPublications] = useState<PublicationProof[]>([]);
+  const [sheetInquiries, setSheetInquiries] = useState<PartnershipInquiry[]>([]);
+  const [sheetStaffLists, setSheetStaffLists] = useState<SpreadsheetStaffLists>({
+    staffAccounts: [],
+    roleInvites: [],
+    roleRequests: [],
+  });
+
+  const applySheetStaffLists = useCallback((lists: SpreadsheetStaffLists) => {
+    setSheetStaffLists({
+      staffAccounts: lists.staffAccounts || [],
+      roleInvites: lists.roleInvites || [],
+      roleRequests: lists.roleRequests || [],
+    });
+    if (lists.spreadsheetUrl) {
+      setSpreadsheetUrl(lists.spreadsheetUrl);
+    }
+  }, []);
+
+  const refreshSpreadsheetData = useCallback(
+    async (tokenOverride?: string) => {
+      const token = tokenOverride ?? sheetSessionTokenRef.current;
+      const snap = await readAllFromSpreadsheet(token || undefined);
+      if (snap) {
+        setSheetMou(snap.mouPartners);
+        setSheetGallery(snap.activityGallery);
+        setSheetPublications(snap.publicationProofs);
+        if (token) {
+          setSheetInquiries(snap.partnershipInquiries);
+        }
+        if (snap.spreadsheetUrl) {
+          setSpreadsheetUrl(snap.spreadsheetUrl);
+        }
+        setSheetDataLoaded(true);
+      }
+      if (token) {
+        try {
+          const users = await fetchSpreadsheetStaffUsers(token);
+          applySheetStaffLists(users);
+        } catch {
+          // Non-admin staff won't list staff directory
+        }
+      }
+    },
+    [applySheetStaffLists]
+  );
+
+  // Public real-time Firestore listeners + initial Spreadsheet read fallback
   useEffect(() => {
     const qMou = query(collection(db, 'mou_partners'), orderBy('createdAt', 'desc'), limit(50));
     const unsubMou = onSnapshot(
@@ -621,16 +786,19 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       () => setLoadedFlags((prev) => ({ ...prev, pubs: true }))
     );
 
+    // Load public Spreadsheet snapshot if Code.gs supports spreadsheet_read
+    refreshSpreadsheetData().catch(() => {});
+
     return () => {
       unsubMou();
       unsubGal();
       unsubPub();
     };
-  }, []);
+  }, [refreshSpreadsheetData]);
 
-  // Staff-only real-time listener for partnership inquiries (Admin + HUMAS)
+  // Staff-only Firestore listener for partnership inquiries
   useEffect(() => {
-    if (!authReady || !roleReady || !isAuthorizedStaff) {
+    if (authSource !== 'firebase' || !authReady || !roleReady || !isAuthorizedStaff) {
       setLiveInquiries([]);
       return;
     }
@@ -652,22 +820,22 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     );
     return unsubInq;
-  }, [authReady, roleReady, isAuthorizedStaff, reportListenerError]);
+  }, [authSource, authReady, roleReady, isAuthorizedStaff, reportListenerError]);
 
-  // Strict Admin-only listeners for Pengaturan Role & Credentials
+  // Strict Admin-only Firestore listeners for Pengaturan Role & Credentials
   useEffect(() => {
-    if (!authReady || !roleReady || !isAdmin) {
-      setStaffAccounts([]);
+    if (authSource !== 'firebase' || !authReady || !roleReady || !isAdmin) {
+      setFbStaffAccounts([]);
       setAdminCredentials({});
-      setRoleInvites([]);
-      setRoleRequests([]);
+      setFbRoleInvites([]);
+      setFbRoleRequests([]);
       return;
     }
 
     const unsubStaff = onSnapshot(
       query(collection(db, 'admins'), limit(50)),
       (snap) => {
-        setStaffAccounts(
+        setFbStaffAccounts(
           snap.docs.map((d) => ({ uid: d.id, ...(d.data() as Omit<StaffAccount, 'uid'>) }))
         );
       },
@@ -689,7 +857,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const unsubInvites = onSnapshot(
       query(collection(db, 'role_invites'), limit(50)),
       (snap) => {
-        setRoleInvites(snap.docs.map((d) => d.data() as RoleInvite));
+        setFbRoleInvites(snap.docs.map((d) => d.data() as RoleInvite));
       },
       (error) => reportListenerError(error, OperationType.LIST, 'role_invites')
     );
@@ -697,7 +865,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const unsubRequests = onSnapshot(
       query(collection(db, 'role_requests'), orderBy('createdAt', 'desc'), limit(50)),
       (snap) => {
-        setRoleRequests(snap.docs.map((d) => d.data() as RoleRequest));
+        setFbRoleRequests(snap.docs.map((d) => d.data() as RoleRequest));
       },
       (error) => reportListenerError(error, OperationType.LIST, 'role_requests')
     );
@@ -708,12 +876,23 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       unsubInvites();
       unsubRequests();
     };
-  }, [authReady, roleReady, isAdmin, reportListenerError]);
+  }, [authSource, authReady, roleReady, isAdmin, reportListenerError]);
 
-  // Auth actions
+  // Refresh Spreadsheet data & staff directory when logging in via Spreadsheet
+  useEffect(() => {
+    if (authSource !== 'spreadsheet' || !sheetSessionToken) return;
+    refreshSpreadsheetData(sheetSessionToken).catch(() => {});
+  }, [authSource, sheetSessionToken, refreshSpreadsheetData]);
+
+  // Unified staff lists for Admin Panel
+  const staffAccounts = authSource === 'spreadsheet' ? sheetStaffLists.staffAccounts : fbStaffAccounts;
+  const roleInvites = authSource === 'spreadsheet' ? sheetStaffLists.roleInvites : fbRoleInvites;
+  const roleRequests = authSource === 'spreadsheet' ? sheetStaffLists.roleRequests : fbRoleRequests;
+
+  // Auth actions (Firebase)
   const loginWithEmail = async (email: string, password: string): Promise<boolean> => {
     const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
-    setUser(cred.user);
+    setFirebaseUser(cred.user);
     return resolveUserRole(cred.user);
   };
 
@@ -725,7 +904,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
     }
     await sendEmailVerification(cred.user).catch(() => {});
-    setUser(cred.user);
+    setFirebaseUser(cred.user);
     setUserRevision((prev) => prev + 1);
     await resolveUserRole(cred.user);
   };
@@ -740,14 +919,55 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       googleProvider.setCustomParameters({ prompt: 'select_account' });
     }
     const cred = await signInWithPopup(auth, googleProvider);
-    setUser(cred.user);
+    setFirebaseUser(cred.user);
     return resolveUserRole(cred.user);
   };
 
   const loginWithFacebook = async (): Promise<boolean> => {
     const cred = await signInWithPopup(auth, facebookProvider);
-    setUser(cred.user);
+    setFirebaseUser(cred.user);
     return resolveUserRole(cred.user);
+  };
+
+  // Auth actions (Spreadsheet)
+  const activateSpreadsheetSession = useCallback(
+    async (sessionToken: string, sessionUser: SpreadsheetUserSession, sheetUrl?: string) => {
+      sheetSessionTokenRef.current = sessionToken;
+      setSheetSessionToken(sessionToken);
+      setSheetUser(sessionUser);
+      setIsAccountDisabled(false);
+      setFirestoreIssue('');
+      if (sheetUrl) setSpreadsheetUrl(sheetUrl);
+      await refreshSpreadsheetData(sessionToken);
+    },
+    [refreshSpreadsheetData]
+  );
+
+  const loginWithSpreadsheet = async (email: string, password: string): Promise<boolean> => {
+    const res = await loginViaSpreadsheet(email, password);
+    await activateSpreadsheetSession(res.sessionToken, res.user, res.spreadsheetUrl);
+    return Boolean(res.user.isActive && (res.user.role === 'admin' || res.user.role === 'humas'));
+  };
+
+  const claimPrimaryAdminSpreadsheet = async (password: string, name?: string): Promise<boolean> => {
+    const res = await claimPrimaryAdminViaSpreadsheet({
+      email: PRIMARY_ADMIN_EMAIL,
+      password,
+      name: name || 'Admin Utama Sekolah',
+    });
+    await activateSpreadsheetSession(res.sessionToken, res.user, res.spreadsheetUrl);
+    setGasAuthStatus((prev) => ({ ...prev, primaryAdminClaimed: true, supportsAuth: true }));
+    return true;
+  };
+
+  const registerWithSpreadsheet = async (
+    name: string,
+    email: string,
+    password: string
+  ): Promise<string> => {
+    const res = await registerViaSpreadsheet({ name, email, password });
+    if (res.spreadsheetUrl) setSpreadsheetUrl(res.spreadsheetUrl);
+    return res.message;
   };
 
   const resendVerification = async () => {
@@ -757,23 +977,43 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const refreshUserStatus = async (): Promise<boolean> => {
+    if (authSource === 'spreadsheet') {
+      await refreshSpreadsheetData();
+      return Boolean(sheetUser?.isActive);
+    }
     if (!auth.currentUser) return false;
     await auth.currentUser.reload();
     await auth.currentUser.getIdToken(true).catch(() => {});
-    setUser(auth.currentUser);
+    setFirebaseUser(auth.currentUser);
     setUserRevision((prev) => prev + 1);
     return resolveUserRole(auth.currentUser);
   };
 
   const requestPasswordReset = async (email: string) => {
+    if (authSource === 'spreadsheet') {
+      throw new Error(
+        'Di mode Data Spreadsheet, atur ulang kata sandi dilakukan oleh Admin Sekolah melalui menu Tambah & Kelola User → Sandi.'
+      );
+    }
     await sendPasswordResetEmail(auth, email.trim().toLowerCase());
   };
 
   const logout = async () => {
     resolveRoleInFlightRef.current = {};
-    await signOut(auth);
-    setUser(null);
-    setStaffRole(null);
+    if (sheetSessionTokenRef.current) {
+      const tokenToRevoke = sheetSessionTokenRef.current;
+      sheetSessionTokenRef.current = '';
+      setSheetSessionToken('');
+      setSheetUser(null);
+      setSheetStaffLists({ staffAccounts: [], roleInvites: [], roleRequests: [] });
+      setSheetInquiries([]);
+      logoutViaSpreadsheet(tokenToRevoke).catch(() => {});
+    }
+    if (auth.currentUser) {
+      await signOut(auth).catch(() => {});
+    }
+    setFirebaseUser(null);
+    setFirebaseStaffRole(null);
     setIsAccountDisabled(false);
     setMyRoleRequest(null);
     setFirestoreIssue('');
@@ -813,12 +1053,24 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
-  // Content Mutations (Authorized Admin or HUMAS)
+  const uploadAssetToDrive = useCallback(
+    async (
+      file: File,
+      folder: DriveFileFolder,
+      onProgress?: (percent: number, label: string) => void
+    ): Promise<DriveUploadResult> => {
+      const authCtx = await getGasAuthContext();
+      return uploadFileToDrive(file, folder, onProgress, authCtx);
+    },
+    [getGasAuthContext]
+  );
+
+  // Content Mutations (Support both Spreadsheet & Firebase modes)
   const saveMouPartner = async (
     data: Omit<MouPartner, 'id' | 'createdAt' | 'updatedAt' | 'createdBy'>,
     existingId?: string
   ) => {
-    if (!auth.currentUser || !isAuthorizedStaff) {
+    if (!isAuthorizedStaff) {
       throw new Error('Hanya Admin atau Staf HUMAS aktif yang dapat menyimpan data MoU.');
     }
     const cleanPayload = {
@@ -834,6 +1086,37 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       pdfDriveId: data.pdfDriveId.slice(0, 128),
       pdfPreviewUrl: data.pdfPreviewUrl.slice(0, 500),
     };
+
+    const authCtx = await getGasAuthContext();
+
+    if (authSource === 'spreadsheet') {
+      const savedId =
+        existingId && !existingId.startsWith('demo-') ? existingId : `mou_${Date.now()}`;
+      const record: MouPartner = {
+        id: savedId,
+        ...cleanPayload,
+        createdAt: new Date().toISOString().slice(0, 10),
+        createdBy: user?.uid || 'spreadsheet',
+      };
+      const meta = await syncRecordToSpreadsheet(
+        'mou_partners',
+        'upsert',
+        { record: record as unknown as Record<string, unknown> },
+        authCtx,
+        true
+      );
+      captureSheetMeta(meta);
+      setSheetMou((prev) => {
+        const exists = prev.some((m) => m.id === savedId);
+        return exists ? prev.map((m) => (m.id === savedId ? record : m)) : [record, ...prev];
+      });
+      setSheetDataLoaded(true);
+      return;
+    }
+
+    if (!auth.currentUser) {
+      throw new Error('Silakan login terlebih dahulu.');
+    }
 
     try {
       let savedId = existingId;
@@ -852,9 +1135,12 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         savedId = ref.id;
       }
       if (savedId) {
-        syncRecordToSpreadsheet('mou_partners', 'upsert', {
-          record: { id: savedId, ...cleanPayload },
-        }).then(captureSheetMeta);
+        syncRecordToSpreadsheet(
+          'mou_partners',
+          'upsert',
+          { record: { id: savedId, ...cleanPayload } },
+          authCtx
+        ).then(captureSheetMeta);
       }
     } catch (error) {
       handleFirestoreError(
@@ -871,13 +1157,34 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setDismissedDemoIds((prev) => ({ ...prev, [partner.id]: true }));
       return;
     }
+    const authCtx = await getGasAuthContext();
+
+    if (authSource === 'spreadsheet') {
+      const meta = await syncRecordToSpreadsheet(
+        'mou_partners',
+        'delete',
+        { id: partner.id },
+        authCtx,
+        true
+      );
+      captureSheetMeta(meta);
+      await Promise.all([
+        deleteDriveFile(partner.pdfDriveId, authCtx),
+        deleteDriveFile(partner.logoDriveId, authCtx),
+      ]);
+      setSheetMou((prev) => prev.filter((m) => m.id !== partner.id));
+      return;
+    }
+
     try {
       await deleteDoc(doc(db, 'mou_partners', partner.id));
       await Promise.all([
-        deleteDriveFile(partner.pdfDriveId),
-        deleteDriveFile(partner.logoDriveId),
+        deleteDriveFile(partner.pdfDriveId, authCtx),
+        deleteDriveFile(partner.logoDriveId, authCtx),
       ]);
-      syncRecordToSpreadsheet('mou_partners', 'delete', { id: partner.id }).then(captureSheetMeta);
+      syncRecordToSpreadsheet('mou_partners', 'delete', { id: partner.id }, authCtx).then(
+        captureSheetMeta
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `mou_partners/${partner.id}`);
     }
@@ -886,7 +1193,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const addActivityGallery = async (
     data: Omit<ActivityGallery, 'id' | 'createdAt' | 'updatedAt' | 'createdBy'>
   ) => {
-    if (!auth.currentUser || !isAuthorizedStaff) {
+    if (!isAuthorizedStaff) {
       throw new Error('Hanya Admin atau Staf HUMAS aktif yang dapat mengunggah dokumentasi.');
     }
     const cleanPayload = {
@@ -897,6 +1204,32 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       description: data.description.trim().slice(0, 1000),
       images: data.images.slice(0, 10),
     };
+    const authCtx = await getGasAuthContext();
+
+    if (authSource === 'spreadsheet') {
+      const savedId = `gal_${Date.now()}`;
+      const record: ActivityGallery = {
+        id: savedId,
+        ...cleanPayload,
+        createdAt: new Date().toISOString().slice(0, 10),
+        createdBy: user?.uid || 'spreadsheet',
+      };
+      const meta = await syncRecordToSpreadsheet(
+        'activity_gallery',
+        'upsert',
+        { record: record as unknown as Record<string, unknown> },
+        authCtx,
+        true
+      );
+      captureSheetMeta(meta);
+      setSheetGallery((prev) => [record, ...prev]);
+      setSheetDataLoaded(true);
+      return;
+    }
+
+    if (!auth.currentUser) {
+      throw new Error('Silakan login terlebih dahulu.');
+    }
     try {
       const ref = await addDoc(collection(db, 'activity_gallery'), {
         ...cleanPayload,
@@ -904,9 +1237,12 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      syncRecordToSpreadsheet('activity_gallery', 'upsert', {
-        record: { id: ref.id, ...cleanPayload },
-      }).then(captureSheetMeta);
+      syncRecordToSpreadsheet(
+        'activity_gallery',
+        'upsert',
+        { record: { id: ref.id, ...cleanPayload } },
+        authCtx
+      ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'activity_gallery');
     }
@@ -918,10 +1254,28 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setDismissedDemoIds((prev) => ({ ...prev, [item.id]: true }));
       return;
     }
+    const authCtx = await getGasAuthContext();
+
+    if (authSource === 'spreadsheet') {
+      const meta = await syncRecordToSpreadsheet(
+        'activity_gallery',
+        'delete',
+        { id: item.id },
+        authCtx,
+        true
+      );
+      captureSheetMeta(meta);
+      await Promise.all(item.images.map((img) => deleteDriveFile(img.driveId, authCtx)));
+      setSheetGallery((prev) => prev.filter((g) => g.id !== item.id));
+      return;
+    }
+
     try {
       await deleteDoc(doc(db, 'activity_gallery', item.id));
-      await Promise.all(item.images.map((img) => deleteDriveFile(img.driveId)));
-      syncRecordToSpreadsheet('activity_gallery', 'delete', { id: item.id }).then(captureSheetMeta);
+      await Promise.all(item.images.map((img) => deleteDriveFile(img.driveId, authCtx)));
+      syncRecordToSpreadsheet('activity_gallery', 'delete', { id: item.id }, authCtx).then(
+        captureSheetMeta
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `activity_gallery/${item.id}`);
     }
@@ -930,7 +1284,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const addPublicationProof = async (
     data: Omit<PublicationProof, 'id' | 'createdAt' | 'updatedAt' | 'createdBy'>
   ) => {
-    if (!auth.currentUser || !isAuthorizedStaff) {
+    if (!isAuthorizedStaff) {
       throw new Error('Hanya Admin atau Staf HUMAS aktif yang dapat menambah bukti publikasi.');
     }
     const cleanPayload = {
@@ -941,6 +1295,32 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       screenshotDriveId: data.screenshotDriveId.slice(0, 128),
       screenshotUrl: data.screenshotUrl.slice(0, 500),
     };
+    const authCtx = await getGasAuthContext();
+
+    if (authSource === 'spreadsheet') {
+      const savedId = `pub_${Date.now()}`;
+      const record: PublicationProof = {
+        id: savedId,
+        ...cleanPayload,
+        createdAt: new Date().toISOString().slice(0, 10),
+        createdBy: user?.uid || 'spreadsheet',
+      };
+      const meta = await syncRecordToSpreadsheet(
+        'publication_proofs',
+        'upsert',
+        { record: record as unknown as Record<string, unknown> },
+        authCtx,
+        true
+      );
+      captureSheetMeta(meta);
+      setSheetPublications((prev) => [record, ...prev]);
+      setSheetDataLoaded(true);
+      return;
+    }
+
+    if (!auth.currentUser) {
+      throw new Error('Silakan login terlebih dahulu.');
+    }
     try {
       const ref = await addDoc(collection(db, 'publication_proofs'), {
         ...cleanPayload,
@@ -948,9 +1328,12 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      syncRecordToSpreadsheet('publication_proofs', 'upsert', {
-        record: { id: ref.id, ...cleanPayload },
-      }).then(captureSheetMeta);
+      syncRecordToSpreadsheet(
+        'publication_proofs',
+        'upsert',
+        { record: { id: ref.id, ...cleanPayload } },
+        authCtx
+      ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'publication_proofs');
     }
@@ -962,10 +1345,28 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setDismissedDemoIds((prev) => ({ ...prev, [item.id]: true }));
       return;
     }
+    const authCtx = await getGasAuthContext();
+
+    if (authSource === 'spreadsheet') {
+      const meta = await syncRecordToSpreadsheet(
+        'publication_proofs',
+        'delete',
+        { id: item.id },
+        authCtx,
+        true
+      );
+      captureSheetMeta(meta);
+      await deleteDriveFile(item.screenshotDriveId, authCtx);
+      setSheetPublications((prev) => prev.filter((p) => p.id !== item.id));
+      return;
+    }
+
     try {
       await deleteDoc(doc(db, 'publication_proofs', item.id));
-      await deleteDriveFile(item.screenshotDriveId);
-      syncRecordToSpreadsheet('publication_proofs', 'delete', { id: item.id }).then(captureSheetMeta);
+      await deleteDriveFile(item.screenshotDriveId, authCtx);
+      syncRecordToSpreadsheet('publication_proofs', 'delete', { id: item.id }, authCtx).then(
+        captureSheetMeta
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `publication_proofs/${item.id}`);
     }
@@ -983,23 +1384,53 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       message: data.message.trim().slice(0, 2000),
       status: 'Baru' as InquiryStatus,
     };
+    let savedId = `inq_${Date.now()}`;
+    let firestoreSaved = false;
     try {
       const ref = await addDoc(collection(db, 'partnership_inquiries'), {
         ...cleanPayload,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      syncRecordToSpreadsheet('partnership_inquiries', 'upsert', {
-        record: { id: ref.id, ...cleanPayload },
-      }).then(captureSheetMeta);
+      savedId = ref.id;
+      firestoreSaved = true;
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'partnership_inquiries');
+      if (!gasAuthStatus.reachable) {
+        handleFirestoreError(error, OperationType.CREATE, 'partnership_inquiries');
+      }
     }
+
+    const meta = await syncRecordToSpreadsheet(
+      'partnership_inquiries',
+      'upsert',
+      { record: { id: savedId, ...cleanPayload }, isPublicSubmit: true },
+      undefined,
+      !firestoreSaved
+    );
+    captureSheetMeta(meta);
   };
 
   const updateInquiryStatus = async (id: string, status: InquiryStatus) => {
     if (!isAuthorizedStaff) throw new Error('Akses ditolak.');
     if (id.startsWith('demo-')) return;
+    const authCtx = await getGasAuthContext();
+
+    if (authSource === 'spreadsheet') {
+      const existingInq = sheetInquiries.find((q) => q.id === id);
+      if (!existingInq) return;
+      const updated: PartnershipInquiry = { ...existingInq, status };
+      const meta = await syncRecordToSpreadsheet(
+        'partnership_inquiries',
+        'upsert',
+        { record: updated as unknown as Record<string, unknown> },
+        authCtx,
+        true
+      );
+      captureSheetMeta(meta);
+      setSheetInquiries((prev) => prev.map((q) => (q.id === id ? updated : q)));
+      return;
+    }
+
     try {
       await updateDoc(doc(db, 'partnership_inquiries', id), {
         status,
@@ -1007,9 +1438,12 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
       const existingInq = liveInquiries.find((q) => q.id === id);
       if (existingInq) {
-        syncRecordToSpreadsheet('partnership_inquiries', 'upsert', {
-          record: { ...existingInq, status },
-        }).then(captureSheetMeta);
+        syncRecordToSpreadsheet(
+          'partnership_inquiries',
+          'upsert',
+          { record: { ...existingInq, status } },
+          authCtx
+        ).then(captureSheetMeta);
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `partnership_inquiries/${id}`);
@@ -1022,9 +1456,26 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setDismissedDemoIds((prev) => ({ ...prev, [id]: true }));
       return;
     }
+    const authCtx = await getGasAuthContext();
+
+    if (authSource === 'spreadsheet') {
+      const meta = await syncRecordToSpreadsheet(
+        'partnership_inquiries',
+        'delete',
+        { id },
+        authCtx,
+        true
+      );
+      captureSheetMeta(meta);
+      setSheetInquiries((prev) => prev.filter((q) => q.id !== id));
+      return;
+    }
+
     try {
       await deleteDoc(doc(db, 'partnership_inquiries', id));
-      syncRecordToSpreadsheet('partnership_inquiries', 'delete', { id }).then(captureSheetMeta);
+      syncRecordToSpreadsheet('partnership_inquiries', 'delete', { id }, authCtx).then(
+        captureSheetMeta
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `partnership_inquiries/${id}`);
     }
@@ -1034,7 +1485,8 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     (
       accounts: StaffAccount[],
       invites: RoleInvite[],
-      requests: RoleRequest[]
+      requests: RoleRequest[],
+      passwordOverrides?: Record<string, string>
     ): SpreadsheetStaffRowPayload[] => {
       const seenEmails = new Set<string>();
       const rows: SpreadsheetStaffRowPayload[] = [];
@@ -1042,6 +1494,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       accounts.forEach((acc) => {
         const cleanEmail = acc.email.trim().toLowerCase();
         if (cleanEmail) seenEmails.add(cleanEmail);
+        const pass = passwordOverrides?.[cleanEmail] || adminCredentials[acc.uid]?.initialPassword;
         rows.push({
           uid: acc.uid,
           name: acc.name,
@@ -1049,6 +1502,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           role: acc.role,
           isActive: acc.isActive,
           statusLabel: acc.isActive ? 'Aktif' : 'Nonaktif',
+          ...(pass && pass.length >= 6 ? { password: pass } : {}),
         });
       });
 
@@ -1083,7 +1537,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       return rows;
     },
-    []
+    [adminCredentials]
   );
 
   // --- Strict Admin-Only Role & User Management Actions ---
@@ -1096,7 +1550,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     uid: string;
     mode: 'created_auth' | 'invited_google' | 'linked_existing' | 'invited_existing';
   }> => {
-    if (!auth.currentUser || !isAdmin) {
+    if (!isAdmin) {
       throw new Error('Hanya Admin Sekolah yang berhak membuat akun staf.');
     }
     const cleanEmail = email.trim().toLowerCase();
@@ -1106,6 +1560,22 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     if (password.length < 6) {
       throw new Error('Kata sandi minimal harus 6 karakter.');
+    }
+
+    if (authSource === 'spreadsheet') {
+      const res = await upsertSpreadsheetStaffUser(sheetSessionTokenRef.current, {
+        name: cleanName,
+        email: cleanEmail,
+        role,
+        password,
+        isActive: true,
+      });
+      applySheetStaffLists(res);
+      return { uid: res.uid || '', mode: 'created_auth' };
+    }
+
+    if (!auth.currentUser) {
+      throw new Error('Silakan login sebagai Admin Sekolah terlebih dahulu.');
     }
 
     const secondaryAuth = getSecondaryAuth();
@@ -1120,14 +1590,13 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       await signOut(secondaryAuth).catch(() => {});
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('auth/operation-not-allowed')) {
-        // Fallback mulus: simpan sebagai undangan Login Google & sinkronkan ke Spreadsheet
         await inviteStaffByEmail(cleanEmail, cleanName, role);
         return { uid: '', mode: 'invited_google' };
       }
       if (msg.includes('auth/email-already-in-use')) {
         const existingUid =
-          staffAccounts.find((s) => s.email.trim().toLowerCase() === cleanEmail)?.uid ||
-          roleRequests.find((r) => r.email.trim().toLowerCase() === cleanEmail)?.uid ||
+          fbStaffAccounts.find((s) => s.email.trim().toLowerCase() === cleanEmail)?.uid ||
+          fbRoleRequests.find((r) => r.email.trim().toLowerCase() === cleanEmail)?.uid ||
           '';
         if (existingUid) {
           await assignStaffByUid(existingUid, cleanEmail, cleanName, role, password);
@@ -1156,19 +1625,19 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         updatedBy: auth.currentUser.uid,
         updatedAt: serverTimestamp(),
       });
-      if (roleRequests.some((r) => r.uid === newUid && r.status !== 'Disetujui')) {
+      if (fbRoleRequests.some((r) => r.uid === newUid && r.status !== 'Disetujui')) {
         batch.update(doc(db, 'role_requests', newUid), {
           status: 'Disetujui',
           updatedAt: serverTimestamp(),
         });
       }
-      if (roleInvites.some((inv) => inv.email.toLowerCase() === cleanEmail)) {
+      if (fbRoleInvites.some((inv) => inv.email.toLowerCase() === cleanEmail)) {
         batch.delete(doc(db, 'role_invites', cleanEmail));
       }
       await batch.commit();
 
       const nextAccounts: StaffAccount[] = [
-        ...staffAccounts.filter((s) => s.uid !== newUid),
+        ...fbStaffAccounts.filter((s) => s.uid !== newUid),
         {
           uid: newUid,
           email: cleanEmail,
@@ -1179,12 +1648,14 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           createdAt: new Date().toISOString(),
         },
       ];
-      const nextInvites = roleInvites.filter((inv) => inv.email.toLowerCase() !== cleanEmail);
-      const nextRequests = roleRequests.map((r) =>
+      const nextInvites = fbRoleInvites.filter((inv) => inv.email.toLowerCase() !== cleanEmail);
+      const nextRequests = fbRoleRequests.map((r) =>
         r.uid === newUid ? { ...r, status: 'Disetujui' as const } : r
       );
+      const authCtx = await getGasAuthContext();
       syncStaffSheetToSpreadsheet(
-        buildMergedStaffRows(nextAccounts, nextInvites, nextRequests)
+        buildMergedStaffRows(nextAccounts, nextInvites, nextRequests, { [cleanEmail]: password }),
+        authCtx
       ).then(captureSheetMeta);
 
       return { uid: newUid, mode: 'created_auth' };
@@ -1195,7 +1666,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const inviteStaffByEmail = async (email: string, name: string, role: StaffRole) => {
-    if (!auth.currentUser || !isAdmin) {
+    if (!isAdmin) {
       throw new Error('Hanya Admin Sekolah yang berhak mengatur role.');
     }
     const cleanEmail = email.trim().toLowerCase();
@@ -1205,19 +1676,33 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error('Akun Admin Utama sudah memiliki akses admin permanen.');
     }
 
-    // Jika user sudah punya akun aktif / tercatat di admins atau role_requests, langsung aktifkan
-    const existingStaff = staffAccounts.find((s) => s.email.trim().toLowerCase() === cleanEmail);
+    if (authSource === 'spreadsheet') {
+      const res = await upsertSpreadsheetStaffUser(sheetSessionTokenRef.current, {
+        name: cleanName,
+        email: cleanEmail,
+        role,
+        isActive: true,
+      });
+      applySheetStaffLists(res);
+      return;
+    }
+
+    if (!auth.currentUser) {
+      throw new Error('Silakan login sebagai Admin Sekolah terlebih dahulu.');
+    }
+
+    const existingStaff = fbStaffAccounts.find((s) => s.email.trim().toLowerCase() === cleanEmail);
     if (existingStaff) {
       await assignStaffByUid(existingStaff.uid, cleanEmail, cleanName, role);
       return;
     }
-    const existingReq = roleRequests.find((r) => r.email.trim().toLowerCase() === cleanEmail);
+    const existingReq = fbRoleRequests.find((r) => r.email.trim().toLowerCase() === cleanEmail);
     if (existingReq) {
       await assignStaffByUid(existingReq.uid, cleanEmail, cleanName, role);
       return;
     }
 
-    const alreadyInvited = roleInvites.some((inv) => inv.email.trim().toLowerCase() === cleanEmail);
+    const alreadyInvited = fbRoleInvites.some((inv) => inv.email.trim().toLowerCase() === cleanEmail);
     try {
       const inviteRef = doc(db, 'role_invites', cleanEmail);
       if (alreadyInvited) {
@@ -1236,7 +1721,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       const nextInvites: RoleInvite[] = [
-        ...roleInvites.filter((inv) => inv.email.toLowerCase() !== cleanEmail),
+        ...fbRoleInvites.filter((inv) => inv.email.toLowerCase() !== cleanEmail),
         {
           email: cleanEmail,
           name: cleanName,
@@ -1245,8 +1730,10 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           createdAt: new Date().toISOString(),
         },
       ];
+      const authCtx = await getGasAuthContext();
       syncStaffSheetToSpreadsheet(
-        buildMergedStaffRows(staffAccounts, nextInvites, roleRequests)
+        buildMergedStaffRows(fbStaffAccounts, nextInvites, fbRoleRequests),
+        authCtx
       ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `role_invites/${cleanEmail}`);
@@ -1260,7 +1747,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     role: StaffRole,
     initialPassword?: string
   ) => {
-    if (!auth.currentUser || !isAdmin) {
+    if (!isAdmin) {
       throw new Error('Hanya Admin Sekolah yang berhak menetapkan role.');
     }
     const cleanUid = uid.trim();
@@ -1272,7 +1759,25 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (cleanEmail === PRIMARY_ADMIN_EMAIL && !isPrimaryAdmin) {
       throw new Error('Akun Admin Utama tidak dapat diubah oleh admin lain.');
     }
-    const existingAccount = staffAccounts.find((s) => s.uid === cleanUid);
+
+    if (authSource === 'spreadsheet') {
+      const res = await upsertSpreadsheetStaffUser(sheetSessionTokenRef.current, {
+        uid: cleanUid,
+        name: cleanName,
+        email: cleanEmail,
+        role,
+        password: initialPassword?.trim(),
+        isActive: true,
+      });
+      applySheetStaffLists(res);
+      return;
+    }
+
+    if (!auth.currentUser) {
+      throw new Error('Silakan login sebagai Admin Sekolah terlebih dahulu.');
+    }
+
+    const existingAccount = fbStaffAccounts.find((s) => s.uid === cleanUid);
     const resolvedEmail = existingAccount ? existingAccount.email.toLowerCase() : cleanEmail;
     try {
       const batch = writeBatch(db);
@@ -1312,19 +1817,19 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           });
         }
       }
-      if (roleRequests.some((r) => r.uid === cleanUid && r.status !== 'Disetujui')) {
+      if (fbRoleRequests.some((r) => r.uid === cleanUid && r.status !== 'Disetujui')) {
         batch.update(doc(db, 'role_requests', cleanUid), {
           status: 'Disetujui',
           updatedAt: serverTimestamp(),
         });
       }
-      if (roleInvites.some((inv) => inv.email.toLowerCase() === resolvedEmail)) {
+      if (fbRoleInvites.some((inv) => inv.email.toLowerCase() === resolvedEmail)) {
         batch.delete(doc(db, 'role_invites', resolvedEmail));
       }
       await batch.commit();
 
       const nextAccounts: StaffAccount[] = [
-        ...staffAccounts.filter((s) => s.uid !== cleanUid),
+        ...fbStaffAccounts.filter((s) => s.uid !== cleanUid),
         {
           uid: cleanUid,
           email: resolvedEmail,
@@ -1335,12 +1840,21 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           createdAt: existingAccount?.createdAt || new Date().toISOString(),
         },
       ];
-      const nextInvites = roleInvites.filter((inv) => inv.email.toLowerCase() !== resolvedEmail);
-      const nextRequests = roleRequests.map((r) =>
+      const nextInvites = fbRoleInvites.filter((inv) => inv.email.toLowerCase() !== resolvedEmail);
+      const nextRequests = fbRoleRequests.map((r) =>
         r.uid === cleanUid ? { ...r, status: 'Disetujui' as const } : r
       );
+      const authCtx = await getGasAuthContext();
       syncStaffSheetToSpreadsheet(
-        buildMergedStaffRows(nextAccounts, nextInvites, nextRequests)
+        buildMergedStaffRows(
+          nextAccounts,
+          nextInvites,
+          nextRequests,
+          initialPassword && initialPassword.trim().length >= 6
+            ? { [resolvedEmail]: initialPassword.trim() }
+            : undefined
+        ),
+        authCtx
       ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `admins/${cleanUid}`);
@@ -1354,7 +1868,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     uid?: string;
     password?: string;
   }): Promise<{ mode: 'uid_linked' | 'created_auth' | 'invited_auto_bind'; uid?: string }> => {
-    if (!auth.currentUser || !isAdmin) {
+    if (!isAdmin) {
       throw new Error('Hanya Admin Sekolah yang berhak menetapkan role.');
     }
     const cleanEmail = params.email.trim().toLowerCase();
@@ -1366,9 +1880,21 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error('Akun Admin Utama sudah memiliki akses admin permanen.');
     }
 
-    // 1. Auto-resolve UID dari pengguna terdaftar (staffAccounts atau roleRequests)
-    const matchedStaff = staffAccounts.find((s) => s.email.trim().toLowerCase() === cleanEmail);
-    const matchedRequest = roleRequests.find((r) => r.email.trim().toLowerCase() === cleanEmail);
+    if (authSource === 'spreadsheet') {
+      const res = await upsertSpreadsheetStaffUser(sheetSessionTokenRef.current, {
+        ...(manualUid ? { uid: manualUid } : {}),
+        name: cleanName,
+        email: cleanEmail,
+        role: params.role,
+        ...(cleanPass.length >= 6 ? { password: cleanPass } : {}),
+        isActive: true,
+      });
+      applySheetStaffLists(res);
+      return { mode: manualUid ? 'uid_linked' : 'created_auth', uid: res.uid };
+    }
+
+    const matchedStaff = fbStaffAccounts.find((s) => s.email.trim().toLowerCase() === cleanEmail);
+    const matchedRequest = fbRoleRequests.find((r) => r.email.trim().toLowerCase() === cleanEmail);
     const resolvedUid = manualUid || matchedStaff?.uid || matchedRequest?.uid || '';
 
     if (resolvedUid) {
@@ -1376,7 +1902,6 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { mode: 'uid_linked', uid: resolvedUid };
     }
 
-    // 2. Jika sandi awal diisi, coba buat akun Firebase Auth sekaligus untuk memperoleh UID otomatis
     if (cleanPass.length >= 6) {
       const res = await createStaffUserByAdmin(cleanName, cleanEmail, cleanPass, params.role);
       if (res.mode === 'created_auth') {
@@ -1388,7 +1913,6 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { mode: 'invited_auto_bind' };
     }
 
-    // 3. Jika belum pernah login, simpan undangan email agar UID otomatis tertaut saat login pertama
     await inviteStaffByEmail(cleanEmail, cleanName, params.role);
     return { mode: 'invited_auto_bind' };
   };
@@ -1397,18 +1921,38 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     uid: string,
     updates: { name: string; role: StaffRole; isActive: boolean }
   ) => {
-    if (!auth.currentUser || !isAdmin) {
+    if (!isAdmin) {
       throw new Error('Hanya Admin Sekolah yang berhak mengubah role.');
     }
-    if (uid === auth.currentUser.uid) {
+    if (uid === user?.uid) {
       throw new Error('Anda tidak dapat mengubah role atau menonaktifkan akun Anda sendiri.');
     }
     const target = staffAccounts.find((s) => s.uid === uid);
     if (target?.email === PRIMARY_ADMIN_EMAIL) {
       throw new Error('Akun Admin Utama tidak dapat diubah role atau dinonaktifkan.');
     }
-    if (target?.role === 'admin' && (updates.role !== 'admin' || !updates.isActive) && !isPrimaryAdmin) {
+    if (
+      target?.role === 'admin' &&
+      (updates.role !== 'admin' || !updates.isActive) &&
+      !isPrimaryAdmin
+    ) {
       throw new Error('Hanya Admin Utama yang dapat menurunkan atau menonaktifkan Admin lain.');
+    }
+
+    if (authSource === 'spreadsheet') {
+      const res = await updateSpreadsheetStaffUser(sheetSessionTokenRef.current, {
+        uid,
+        email: target?.email,
+        name: updates.name.trim().slice(0, 100),
+        role: updates.role,
+        isActive: updates.isActive,
+      });
+      applySheetStaffLists(res);
+      return;
+    }
+
+    if (!auth.currentUser) {
+      throw new Error('Silakan login sebagai Admin Sekolah terlebih dahulu.');
     }
     try {
       const cleanName = updates.name.trim().slice(0, 100);
@@ -1419,13 +1963,15 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         assignedBy: auth.currentUser.uid,
         updatedAt: serverTimestamp(),
       });
-      const nextAccounts = staffAccounts.map((s) =>
+      const nextAccounts = fbStaffAccounts.map((s) =>
         s.uid === uid
           ? { ...s, name: cleanName, role: updates.role, isActive: updates.isActive }
           : s
       );
+      const authCtx = await getGasAuthContext();
       syncStaffSheetToSpreadsheet(
-        buildMergedStaffRows(nextAccounts, roleInvites, roleRequests)
+        buildMergedStaffRows(nextAccounts, fbRoleInvites, fbRoleRequests),
+        authCtx
       ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `admins/${uid}`);
@@ -1437,37 +1983,60 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     email: string,
     initialPassword: string
   ) => {
-    if (!auth.currentUser || !isAdmin) {
+    if (!isAdmin) {
       throw new Error('Hanya Admin Sekolah yang berhak menyimpan catatan sandi.');
     }
     if (initialPassword.trim().length < 6) {
       throw new Error('Sandi minimal 6 karakter.');
     }
+    const cleanPass = initialPassword.trim().slice(0, 128);
+
+    if (authSource === 'spreadsheet') {
+      const res = await updateSpreadsheetStaffUser(sheetSessionTokenRef.current, {
+        uid,
+        email: email.trim().toLowerCase(),
+        password: cleanPass,
+      });
+      applySheetStaffLists(res);
+      return;
+    }
+
+    if (!auth.currentUser) {
+      throw new Error('Silakan login sebagai Admin Sekolah terlebih dahulu.');
+    }
     try {
       const credRef = doc(db, 'admin_credentials', uid);
       if (adminCredentials[uid]) {
         await updateDoc(credRef, {
-          initialPassword: initialPassword.trim().slice(0, 128),
+          initialPassword: cleanPass,
           updatedBy: auth.currentUser.uid,
           updatedAt: serverTimestamp(),
         });
       } else {
         await setDoc(credRef, {
           email: email.trim().toLowerCase(),
-          initialPassword: initialPassword.trim().slice(0, 128),
+          initialPassword: cleanPass,
           updatedBy: auth.currentUser.uid,
           updatedAt: serverTimestamp(),
         });
       }
+      const authCtx = await getGasAuthContext();
+      syncStaffSheetToSpreadsheet(
+        buildMergedStaffRows(fbStaffAccounts, fbRoleInvites, fbRoleRequests, {
+          [email.trim().toLowerCase()]: cleanPass,
+        }),
+        authCtx
+      ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `admin_credentials/${uid}`);
     }
   };
 
   const deleteStaffCredential = async (uid: string) => {
-    if (!auth.currentUser || !isAdmin) {
+    if (!isAdmin) {
       throw new Error('Hanya Admin Sekolah yang berhak menghapus catatan sandi.');
     }
+    if (authSource === 'spreadsheet') return;
     try {
       await deleteDoc(doc(db, 'admin_credentials', uid));
     } catch (error) {
@@ -1476,10 +2045,10 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const removeStaffAccount = async (uid: string, email?: string) => {
-    if (!auth.currentUser || !isAdmin) {
+    if (!isAdmin) {
       throw new Error('Hanya Admin Sekolah yang berhak menghapus user.');
     }
-    if (uid === auth.currentUser.uid) {
+    if (uid === user?.uid) {
       throw new Error('Anda tidak dapat menghapus akun Anda sendiri.');
     }
     const target = staffAccounts.find((s) => s.uid === uid);
@@ -1490,6 +2059,16 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (target?.role === 'admin' && !isPrimaryAdmin) {
       throw new Error('Hanya Admin Utama yang dapat menghapus pengguna dengan role Admin.');
     }
+
+    if (authSource === 'spreadsheet') {
+      const res = await deleteSpreadsheetStaffUser(sheetSessionTokenRef.current, {
+        uid,
+        email: targetEmail,
+      });
+      applySheetStaffLists(res);
+      return;
+    }
+
     try {
       const batch = writeBatch(db);
       batch.delete(doc(db, 'admins', uid));
@@ -1499,11 +2078,13 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         batch.delete(doc(db, 'role_invites', targetEmail));
       }
       await batch.commit();
-      const nextAccounts = staffAccounts.filter((s) => s.uid !== uid);
-      const nextInvites = roleInvites.filter((inv) => inv.email.toLowerCase() !== targetEmail);
-      const nextRequests = roleRequests.filter((r) => r.uid !== uid);
+      const nextAccounts = fbStaffAccounts.filter((s) => s.uid !== uid);
+      const nextInvites = fbRoleInvites.filter((inv) => inv.email.toLowerCase() !== targetEmail);
+      const nextRequests = fbRoleRequests.filter((r) => r.uid !== uid);
+      const authCtx = await getGasAuthContext();
       syncStaffSheetToSpreadsheet(
-        buildMergedStaffRows(nextAccounts, nextInvites, nextRequests)
+        buildMergedStaffRows(nextAccounts, nextInvites, nextRequests),
+        authCtx
       ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `admins/${uid}`);
@@ -1515,16 +2096,30 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const cleanEmail = email.trim().toLowerCase();
     const rawName = name.trim().slice(0, 100);
     const cleanName = rawName.length >= 2 ? rawName : 'Staf Sekolah';
+
+    if (authSource === 'spreadsheet') {
+      const res = await upsertSpreadsheetStaffUser(sheetSessionTokenRef.current, {
+        name: cleanName,
+        email: cleanEmail,
+        role,
+        isActive: true,
+      });
+      applySheetStaffLists(res);
+      return;
+    }
+
     try {
       await updateDoc(doc(db, 'role_invites', cleanEmail), {
         name: cleanName,
         role,
       });
-      const nextInvites = roleInvites.map((inv) =>
+      const nextInvites = fbRoleInvites.map((inv) =>
         inv.email.toLowerCase() === cleanEmail ? { ...inv, name: cleanName, role } : inv
       );
+      const authCtx = await getGasAuthContext();
       syncStaffSheetToSpreadsheet(
-        buildMergedStaffRows(staffAccounts, nextInvites, roleRequests)
+        buildMergedStaffRows(fbStaffAccounts, nextInvites, fbRoleRequests),
+        authCtx
       ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `role_invites/${cleanEmail}`);
@@ -1534,11 +2129,22 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const revokeRoleInvite = async (email: string) => {
     if (!isAdmin) throw new Error('Akses ditolak.');
     const cleanEmail = email.trim().toLowerCase();
+
+    if (authSource === 'spreadsheet') {
+      const res = await deleteSpreadsheetStaffUser(sheetSessionTokenRef.current, {
+        email: cleanEmail,
+      });
+      applySheetStaffLists(res);
+      return;
+    }
+
     try {
       await deleteDoc(doc(db, 'role_invites', cleanEmail));
-      const nextInvites = roleInvites.filter((inv) => inv.email.toLowerCase() !== cleanEmail);
+      const nextInvites = fbRoleInvites.filter((inv) => inv.email.toLowerCase() !== cleanEmail);
+      const authCtx = await getGasAuthContext();
       syncStaffSheetToSpreadsheet(
-        buildMergedStaffRows(staffAccounts, nextInvites, roleRequests)
+        buildMergedStaffRows(fbStaffAccounts, nextInvites, fbRoleRequests),
+        authCtx
       ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `role_invites/${cleanEmail}`);
@@ -1546,8 +2152,22 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const approveRoleRequest = async (req: RoleRequest, role: StaffRole) => {
-    if (!auth.currentUser || !isAdmin) {
+    if (!isAdmin) {
       throw new Error('Hanya Admin Sekolah yang dapat menyetujui akses.');
+    }
+
+    if (authSource === 'spreadsheet') {
+      const res = await approveSpreadsheetRoleRequest(sheetSessionTokenRef.current, {
+        uid: req.uid,
+        email: req.email,
+        role,
+      });
+      applySheetStaffLists(res);
+      return;
+    }
+
+    if (!auth.currentUser) {
+      throw new Error('Silakan login sebagai Admin Sekolah terlebih dahulu.');
     }
     try {
       const batch = writeBatch(db);
@@ -1561,7 +2181,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         isActive: true,
         assignedBy: auth.currentUser.uid,
       };
-      const existingAcc = staffAccounts.find((s) => s.uid === req.uid);
+      const existingAcc = fbStaffAccounts.find((s) => s.uid === req.uid);
       if (existingAcc) {
         batch.update(doc(db, 'admins', req.uid), {
           name: cleanName,
@@ -1584,18 +2204,20 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       await batch.commit();
 
       const nextAccounts: StaffAccount[] = [
-        ...staffAccounts.filter((s) => s.uid !== req.uid),
+        ...fbStaffAccounts.filter((s) => s.uid !== req.uid),
         {
           uid: req.uid,
           ...staffData,
           createdAt: existingAcc?.createdAt || new Date().toISOString(),
         },
       ];
-      const nextRequests = roleRequests.map((r) =>
+      const nextRequests = fbRoleRequests.map((r) =>
         r.uid === req.uid ? { ...r, status: 'Disetujui' as const } : r
       );
+      const authCtx = await getGasAuthContext();
       syncStaffSheetToSpreadsheet(
-        buildMergedStaffRows(nextAccounts, roleInvites, nextRequests)
+        buildMergedStaffRows(nextAccounts, fbRoleInvites, nextRequests),
+        authCtx
       ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `approve_role/${req.uid}`);
@@ -1604,16 +2226,23 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const rejectRoleRequest = async (uid: string) => {
     if (!isAdmin) throw new Error('Akses ditolak.');
+    if (authSource === 'spreadsheet') {
+      const res = await rejectSpreadsheetRoleRequest(sheetSessionTokenRef.current, uid);
+      applySheetStaffLists(res);
+      return;
+    }
     try {
       await updateDoc(doc(db, 'role_requests', uid), {
         status: 'Ditolak',
         updatedAt: serverTimestamp(),
       });
-      const nextRequests = roleRequests.map((r) =>
+      const nextRequests = fbRoleRequests.map((r) =>
         r.uid === uid ? { ...r, status: 'Ditolak' as const } : r
       );
+      const authCtx = await getGasAuthContext();
       syncStaffSheetToSpreadsheet(
-        buildMergedStaffRows(staffAccounts, roleInvites, nextRequests)
+        buildMergedStaffRows(fbStaffAccounts, fbRoleInvites, nextRequests),
+        authCtx
       ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `role_requests/${uid}`);
@@ -1622,11 +2251,18 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const deleteRoleRequest = async (uid: string) => {
     if (!isAdmin) throw new Error('Akses ditolak.');
+    if (authSource === 'spreadsheet') {
+      const res = await deleteSpreadsheetStaffUser(sheetSessionTokenRef.current, { uid });
+      applySheetStaffLists(res);
+      return;
+    }
     try {
       await deleteDoc(doc(db, 'role_requests', uid));
-      const nextRequests = roleRequests.filter((r) => r.uid !== uid);
+      const nextRequests = fbRoleRequests.filter((r) => r.uid !== uid);
+      const authCtx = await getGasAuthContext();
       syncStaffSheetToSpreadsheet(
-        buildMergedStaffRows(staffAccounts, roleInvites, nextRequests)
+        buildMergedStaffRows(fbStaffAccounts, fbRoleInvites, nextRequests),
+        authCtx
       ).then(captureSheetMeta);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `role_requests/${uid}`);
@@ -1634,8 +2270,33 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const seedSampleDataToFirestore = async (): Promise<number> => {
-    if (!auth.currentUser || !isAuthorizedStaff) {
+    if (!isAuthorizedStaff) {
       throw new Error('Silakan login sebagai Admin atau Staf HUMAS aktif terlebih dahulu.');
+    }
+
+    if (authSource === 'spreadsheet') {
+      const authCtx = await getGasAuthContext();
+      const res = await syncAllToSpreadsheet(
+        {
+          mouPartners: sheetMou.length > 0 ? sheetMou : INITIAL_MOU_PARTNERS,
+          activityGallery: sheetGallery.length > 0 ? sheetGallery : INITIAL_ACTIVITY_GALLERY,
+          publicationProofs:
+            sheetPublications.length > 0 ? sheetPublications : INITIAL_PUBLICATION_PROOFS,
+          partnershipInquiries: sheetInquiries.length > 0 ? sheetInquiries : INITIAL_INQUIRIES,
+          ...(isAdmin
+            ? { staffAccounts: buildMergedStaffRows(staffAccounts, roleInvites, roleRequests) }
+            : {}),
+        },
+        authCtx
+      );
+      if (!res.ok) throw new Error(res.message);
+      captureSheetMeta(res);
+      await refreshSpreadsheetData(sheetSessionTokenRef.current);
+      return INITIAL_MOU_PARTNERS.length + INITIAL_ACTIVITY_GALLERY.length + INITIAL_PUBLICATION_PROOFS.length;
+    }
+
+    if (!auth.currentUser) {
+      throw new Error('Silakan login terlebih dahulu.');
     }
     const uid = auth.currentUser.uid;
     const batch = writeBatch(db);
@@ -1715,38 +2376,79 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return count;
   };
 
-  const usingFallbackMou = loadedFlags.mou && liveMou.length === 0;
-  const usingFallbackGallery = loadedFlags.gallery && liveGallery.length === 0;
-  const usingFallbackPublications = loadedFlags.pubs && livePublications.length === 0;
+  // Resolved list precedence:
+  // In Spreadsheet auth mode -> prefer live Spreadsheet data when loaded (falling back to Firestore / demo if Spreadsheet is empty)
+  // In Firebase / Public mode -> prefer Firestore live data, then Spreadsheet snapshot if available, then demo data
+  const effectiveLiveMou = useMemo(() => {
+    if (authSource === 'spreadsheet') {
+      if (sheetMou.length > 0) return sheetMou;
+      if (liveMou.length > 0) return liveMou;
+      return [];
+    }
+    if (liveMou.length > 0) return liveMou;
+    if (sheetMou.length > 0) return sheetMou;
+    return [];
+  }, [authSource, sheetMou, liveMou]);
+
+  const effectiveLiveGallery = useMemo(() => {
+    if (authSource === 'spreadsheet') {
+      if (sheetGallery.length > 0) return sheetGallery;
+      if (liveGallery.length > 0) return liveGallery;
+      return [];
+    }
+    if (liveGallery.length > 0) return liveGallery;
+    if (sheetGallery.length > 0) return sheetGallery;
+    return [];
+  }, [authSource, sheetGallery, liveGallery]);
+
+  const effectiveLivePubs = useMemo(() => {
+    if (authSource === 'spreadsheet') {
+      if (sheetPublications.length > 0) return sheetPublications;
+      if (livePublications.length > 0) return livePublications;
+      return [];
+    }
+    if (livePublications.length > 0) return livePublications;
+    if (sheetPublications.length > 0) return sheetPublications;
+    return [];
+  }, [authSource, sheetPublications, livePublications]);
+
+  const usingFallbackMou = (loadedFlags.mou || sheetDataLoaded) && effectiveLiveMou.length === 0;
+  const usingFallbackGallery =
+    (loadedFlags.gallery || sheetDataLoaded) && effectiveLiveGallery.length === 0;
+  const usingFallbackPublications =
+    (loadedFlags.pubs || sheetDataLoaded) && effectiveLivePubs.length === 0;
 
   const mouList = useMemo(
     () =>
-      liveMou.length > 0
-        ? liveMou
+      effectiveLiveMou.length > 0
+        ? effectiveLiveMou
         : INITIAL_MOU_PARTNERS.filter((item) => !dismissedDemoIds[item.id]),
-    [liveMou, dismissedDemoIds]
+    [effectiveLiveMou, dismissedDemoIds]
   );
   const galleryList = useMemo(
     () =>
-      liveGallery.length > 0
-        ? liveGallery
+      effectiveLiveGallery.length > 0
+        ? effectiveLiveGallery
         : INITIAL_ACTIVITY_GALLERY.filter((item) => !dismissedDemoIds[item.id]),
-    [liveGallery, dismissedDemoIds]
+    [effectiveLiveGallery, dismissedDemoIds]
   );
   const publicationList = useMemo(
     () =>
-      livePublications.length > 0
-        ? livePublications
+      effectiveLivePubs.length > 0
+        ? effectiveLivePubs
         : INITIAL_PUBLICATION_PROOFS.filter((item) => !dismissedDemoIds[item.id]),
-    [livePublications, dismissedDemoIds]
+    [effectiveLivePubs, dismissedDemoIds]
   );
-  const inquiryList = useMemo(
-    () =>
-      liveInquiries.length > 0
-        ? liveInquiries
-        : INITIAL_INQUIRIES.filter((item) => !dismissedDemoIds[item.id]),
-    [liveInquiries, dismissedDemoIds]
-  );
+  const inquiryList = useMemo(() => {
+    if (authSource === 'spreadsheet') {
+      return sheetInquiries.length > 0
+        ? sheetInquiries
+        : INITIAL_INQUIRIES.filter((item) => !dismissedDemoIds[item.id]);
+    }
+    return liveInquiries.length > 0
+      ? liveInquiries
+      : INITIAL_INQUIRIES.filter((item) => !dismissedDemoIds[item.id]);
+  }, [authSource, sheetInquiries, liveInquiries, dismissedDemoIds]);
 
   const loadingData = !loadedFlags.mou || !loadedFlags.gallery || !loadedFlags.pubs;
 
@@ -1762,13 +2464,17 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const mergedStaff = isAdmin
         ? buildMergedStaffRows(staffAccounts, roleInvites, roleRequests)
         : undefined;
-      const result = await syncAllToSpreadsheet({
-        mouPartners: mouList,
-        activityGallery: galleryList,
-        publicationProofs: publicationList,
-        partnershipInquiries: inquiryList,
-        ...(mergedStaff ? { staffAccounts: mergedStaff } : {}),
-      });
+      const authCtx = await getGasAuthContext();
+      const result = await syncAllToSpreadsheet(
+        {
+          mouPartners: mouList,
+          activityGallery: galleryList,
+          publicationProofs: publicationList,
+          partnershipInquiries: inquiryList,
+          ...(mergedStaff ? { staffAccounts: mergedStaff } : {}),
+        },
+        authCtx
+      );
       if (result.ok) {
         captureSheetMeta(result);
       }
@@ -1782,8 +2488,10 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!isAdmin) return false;
     setSheetSyncing(true);
     try {
+      const authCtx = await getGasAuthContext();
       const meta = await syncStaffSheetToSpreadsheet(
-        buildMergedStaffRows(staffAccounts, roleInvites, roleRequests)
+        buildMergedStaffRows(staffAccounts, roleInvites, roleRequests),
+        authCtx
       );
       if (meta) {
         captureSheetMeta(meta);
@@ -1805,6 +2513,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         isDark,
         toggleDark,
         user,
+        authSource,
         authReady,
         staffRole,
         isPrimaryAdmin,
@@ -1813,10 +2522,15 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         isAccountDisabled,
         needsVerification,
         myRoleRequest,
+        gasAuthStatus,
+        refreshGasAuthStatus,
         loginWithEmail,
         registerWithEmail,
         loginWithGoogle,
         loginWithFacebook,
+        loginWithSpreadsheet,
+        claimPrimaryAdminSpreadsheet,
+        registerWithSpreadsheet,
         resendVerification,
         refreshUserStatus,
         requestPasswordReset,
@@ -1837,6 +2551,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         adminCredentials,
         roleInvites,
         roleRequests,
+        uploadAssetToDrive,
         saveMouPartner,
         removeMouPartner,
         addActivityGallery,

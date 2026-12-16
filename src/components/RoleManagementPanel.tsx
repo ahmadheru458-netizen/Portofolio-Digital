@@ -37,6 +37,7 @@ function getInitials(name: string, email: string): string {
 export const RoleManagementPanel: React.FC = () => {
   const {
     user,
+    authSource,
     isPrimaryAdmin,
     staffAccounts,
     adminCredentials,
@@ -61,7 +62,7 @@ export const RoleManagementPanel: React.FC = () => {
   } = useHumas();
 
   const [provisionMode, setProvisionMode] = useState<'password' | 'google'>(
-    isGoogleHostedStarterProject ? 'google' : 'password'
+    authSource === 'spreadsheet' || !isGoogleHostedStarterProject ? 'password' : 'google'
   );
   const [nameInput, setNameInput] = useState('');
   const [emailInput, setEmailInput] = useState('');
@@ -397,7 +398,10 @@ export const RoleManagementPanel: React.FC = () => {
       );
       setInspectMsg({
         type: 'ok',
-        text: 'Catatan sandi awal berhasil diperbarui dan hanya dapat dilihat oleh Admin.',
+        text:
+          authSource === 'spreadsheet'
+            ? 'Kata sandi baru berhasil diperbarui (terenkripsi) di Spreadsheet dan siap dipakai login.'
+            : 'Catatan sandi awal berhasil diperbarui dan hanya dapat dilihat oleh Admin.',
       });
     } catch (err) {
       setInspectMsg({
@@ -700,36 +704,38 @@ export const RoleManagementPanel: React.FC = () => {
             </p>
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl w-fit">
-            <button
-              type="button"
-              onClick={() => {
-                setProvisionMode('password');
-                setFeedback(null);
-              }}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
-                provisionMode === 'password'
-                  ? 'bg-white dark:bg-slate-900 text-[#0F172A] dark:text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              Akun Email &amp; Sandi
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setProvisionMode('google');
-                setFeedback(null);
-              }}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
-                provisionMode === 'google'
-                  ? 'bg-white dark:bg-slate-900 text-[#0F172A] dark:text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              Undangan Google / Facebook
-            </button>
-          </div>
+          {authSource !== 'spreadsheet' && (
+            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl w-fit">
+              <button
+                type="button"
+                onClick={() => {
+                  setProvisionMode('password');
+                  setFeedback(null);
+                }}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                  provisionMode === 'password'
+                    ? 'bg-white dark:bg-slate-900 text-[#0F172A] dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Akun Email &amp; Sandi
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setProvisionMode('google');
+                  setFeedback(null);
+                }}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                  provisionMode === 'google'
+                    ? 'bg-white dark:bg-slate-900 text-[#0F172A] dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Undangan Google / Facebook
+              </button>
+            </div>
+          )}
         </div>
 
         <form onSubmit={handleAssignSubmit} className="space-y-6 pt-5">
@@ -993,18 +999,20 @@ export const RoleManagementPanel: React.FC = () => {
                 <ExternalLink className="w-3.5 h-3.5" />
               </a>
             )}
-            <button
-              type="button"
-              onClick={toggleShowAllPasswords}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-[#0F172A] dark:text-white hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
-            >
-              {showAllPasswords ? (
-                <EyeOff className="w-3.5 h-3.5 text-[#0284C7]" />
-              ) : (
-                <Eye className="w-3.5 h-3.5 text-[#0284C7]" />
-              )}
-              <span>{showAllPasswords ? 'Tutup Semua Sandi' : 'Lihat Semua Sandi'}</span>
-            </button>
+            {authSource !== 'spreadsheet' && (
+              <button
+                type="button"
+                onClick={toggleShowAllPasswords}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-[#0F172A] dark:text-white hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+              >
+                {showAllPasswords ? (
+                  <EyeOff className="w-3.5 h-3.5 text-[#0284C7]" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5 text-[#0284C7]" />
+                )}
+                <span>{showAllPasswords ? 'Tutup Semua Sandi' : 'Lihat Semua Sandi'}</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -1147,7 +1155,9 @@ export const RoleManagementPanel: React.FC = () => {
                               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:border-[#0284C7] hover:text-[#0284C7] cursor-pointer"
                             >
                               <KeyRound className="w-3.5 h-3.5" />
-                              <span>Lihat / Catat Sandi</span>
+                              <span>
+                                {authSource === 'spreadsheet' ? 'Atur Sandi Baru' : 'Lihat / Catat Sandi'}
+                              </span>
                             </button>
                           )}
                         </td>
@@ -1501,7 +1511,9 @@ export const RoleManagementPanel: React.FC = () => {
                   </div>
                 ) : (
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Belum ada catatan sandi lokal (pengguna masuk via Google/Facebook atau belum dicatat).
+                    {authSource === 'spreadsheet'
+                      ? 'Kata sandi tersimpan dalam bentuk hash terenkripsi di Spreadsheet. Anda dapat menetapkan sandi baru di bawah.'
+                      : 'Belum ada catatan sandi lokal (pengguna masuk via Google/Facebook atau belum dicatat).'}
                   </p>
                 )}
               </div>
@@ -1510,7 +1522,9 @@ export const RoleManagementPanel: React.FC = () => {
             <form onSubmit={handleSaveInspectPassword} className="space-y-3">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Simpan / Perbarui Catatan Sandi Awal (Min. 6 Karakter)
+                  {authSource === 'spreadsheet'
+                    ? 'Atur Kata Sandi Baru di Spreadsheet (Min. 6 Karakter)'
+                    : 'Simpan / Perbarui Catatan Sandi Awal (Min. 6 Karakter)'}
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -1520,7 +1534,7 @@ export const RoleManagementPanel: React.FC = () => {
                     maxLength={128}
                     value={inspectNewPassword}
                     onChange={(e) => setInspectNewPassword(e.target.value)}
-                    placeholder="Masukkan catatan sandi awal"
+                    placeholder="Masukkan kata sandi (min. 6 karakter)"
                     className="flex-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono"
                   />
                   <button
@@ -1533,28 +1547,30 @@ export const RoleManagementPanel: React.FC = () => {
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => handleSendResetForUser(inspectingAccount.email, true)}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] hover:underline cursor-pointer"
-                >
-                  <KeyRound className="w-3.5 h-3.5" />
-                  <span>Kirim Email Reset Sandi</span>
-                </button>
-
-                {adminCredentials[inspectingAccount.uid]?.initialPassword && (
+              {authSource !== 'spreadsheet' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <button
                     type="button"
-                    disabled={inspectSaving}
-                    onClick={handleClearInspectPassword}
-                    className="inline-flex items-center gap-1 text-xs font-semibold text-rose-600 hover:underline cursor-pointer disabled:opacity-50"
+                    onClick={() => handleSendResetForUser(inspectingAccount.email, true)}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] hover:underline cursor-pointer"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Hapus Catatan Sandi</span>
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Kirim Email Reset Sandi</span>
                   </button>
-                )}
-              </div>
+
+                  {adminCredentials[inspectingAccount.uid]?.initialPassword && (
+                    <button
+                      type="button"
+                      disabled={inspectSaving}
+                      onClick={handleClearInspectPassword}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-rose-600 hover:underline cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Hapus Catatan Sandi</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </form>
 
             {inspectMsg && (
@@ -1643,7 +1659,9 @@ export const RoleManagementPanel: React.FC = () => {
 
               <div>
                 <label className="block text-xs font-semibold mb-1">
-                  Catatan Sandi Awal (Terlihat Admin)
+                  {authSource === 'spreadsheet'
+                    ? 'Atur Ulang Kata Sandi (Opsional)'
+                    : 'Catatan Sandi Awal (Terlihat Admin)'}
                 </label>
                 <input
                   type="text"
@@ -1651,17 +1669,23 @@ export const RoleManagementPanel: React.FC = () => {
                   maxLength={128}
                   value={editPassword}
                   onChange={(e) => setEditPassword(e.target.value)}
-                  placeholder="Isi min. 6 karakter untuk mencatat sandi"
+                  placeholder={
+                    authSource === 'spreadsheet'
+                      ? 'Kosongkan jika sandi tetap, atau isi min. 6 karakter'
+                      : 'Isi min. 6 karakter untuk mencatat sandi'
+                  }
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
                 />
-                <button
-                  type="button"
-                  onClick={() => handleSendResetForUser(editingAccount.email)}
-                  className="mt-2 inline-flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] hover:underline cursor-pointer"
-                >
-                  <KeyRound className="w-3.5 h-3.5" />
-                  <span>Kirim Email Reset Sandi Resmi ke Staf</span>
-                </button>
+                {authSource !== 'spreadsheet' && (
+                  <button
+                    type="button"
+                    onClick={() => handleSendResetForUser(editingAccount.email)}
+                    className="mt-2 inline-flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] hover:underline cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Kirim Email Reset Sandi Resmi ke Staf</span>
+                  </button>
+                )}
               </div>
 
               {editMsg && (

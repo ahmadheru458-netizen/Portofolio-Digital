@@ -31,7 +31,7 @@ import {
   PartnershipInquiry,
   PublicationProof,
 } from '../types/humas';
-import { isGasConfigured, uploadFileToDrive } from '../utils/driveUploader';
+import { isGasConfigured } from '../utils/driveUploader';
 import { SetupIntegrationPanel } from './SetupIntegrationPanel';
 import { RoleManagementPanel } from './RoleManagementPanel';
 import { SpreadsheetRecapPanel } from './SpreadsheetRecapPanel';
@@ -67,6 +67,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
 }) => {
   const {
     user,
+    authSource,
     staffRole,
     isAdmin,
     isAuthorizedStaff,
@@ -79,6 +80,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     inquiryList,
     roleRequests,
     firestoreIssue,
+    uploadAssetToDrive,
     saveMouPartner,
     removeMouPartner,
     addActivityGallery,
@@ -234,7 +236,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
       let pdfPreviewUrl = editingMou?.pdfPreviewUrl || '';
 
       if (logoFile) {
-        const resLogo = await uploadFileToDrive(logoFile, 'partner_logos', (p, msg) => {
+        const resLogo = await uploadAssetToDrive(logoFile, 'partner_logos', (p, msg) => {
           setUploadPercent(Math.round(p * 0.45));
           setUploadStep(msg);
         });
@@ -243,7 +245,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
       }
 
       if (pdfFile) {
-        const resPdf = await uploadFileToDrive(pdfFile, 'mou_pdf', (p, msg) => {
+        const resPdf = await uploadAssetToDrive(pdfFile, 'mou_pdf', (p, msg) => {
           setUploadPercent(45 + Math.round(p * 0.45));
           setUploadStep(msg);
         });
@@ -252,7 +254,11 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
       }
 
       setUploadPercent(95);
-      setUploadStep('Menyimpan metadata MoU ke Cloud Firestore...');
+      setUploadStep(
+        authSource === 'spreadsheet'
+          ? 'Menyimpan metadata MoU ke Google Spreadsheet...'
+          : 'Menyimpan metadata MoU ke Cloud Firestore...'
+      );
       await saveMouPartner(
         {
           partnerName,
@@ -295,7 +301,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
       const uploadedImages: Array<{ driveId: string; url: string }> = [];
       for (let i = 0; i < galFiles.length; i++) {
         const file = galFiles[i];
-        const res = await uploadFileToDrive(file, 'activity_gallery', (p, msg) => {
+        const res = await uploadAssetToDrive(file, 'activity_gallery', (p, msg) => {
           const base = (i / galFiles.length) * 90;
           const span = (1 / galFiles.length) * 90;
           setUploadPercent(Math.round(base + (p / 100) * span));
@@ -310,7 +316,11 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
       }
 
       setUploadPercent(95);
-      setUploadStep('Menyimpan metadata galeri ke Cloud Firestore...');
+      setUploadStep(
+        authSource === 'spreadsheet'
+          ? 'Menyimpan metadata galeri ke Google Spreadsheet...'
+          : 'Menyimpan metadata galeri ke Cloud Firestore...'
+      );
       await addActivityGallery({
         title: galTitle,
         category: galCategory,
@@ -344,7 +354,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
       let screenshotUrl = '';
 
       if (pubFile) {
-        const res = await uploadFileToDrive(pubFile, 'publication_proofs', (p, msg) => {
+        const res = await uploadAssetToDrive(pubFile, 'publication_proofs', (p, msg) => {
           setUploadPercent(Math.round(p * 0.9));
           setUploadStep(msg);
         });
@@ -353,7 +363,11 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
       }
 
       setUploadPercent(95);
-      setUploadStep('Menyimpan metadata publikasi ke Cloud Firestore...');
+      setUploadStep(
+        authSource === 'spreadsheet'
+          ? 'Menyimpan metadata publikasi ke Google Spreadsheet...'
+          : 'Menyimpan metadata publikasi ke Cloud Firestore...'
+      );
       await addPublicationProof({
         title: pubTitle,
         mediaName: pubMedia,
@@ -416,6 +430,10 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
             <span>Akun: {user?.email}</span>
             <span aria-hidden="true">·</span>
             <span>Role: {staffRole === 'admin' ? 'Admin Sekolah' : 'Staf HUMAS'}</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Database: {authSource === 'spreadsheet' ? 'Google Spreadsheet' : 'Cloud Firestore'}
+            </span>
             <span aria-hidden="true">·</span>
             <span>
               Penyimpanan Drive:{' '}
