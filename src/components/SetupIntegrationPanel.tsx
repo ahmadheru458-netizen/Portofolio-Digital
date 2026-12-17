@@ -7,6 +7,7 @@ import {
   Database,
   ExternalLink,
   Globe,
+  HardDriveUpload,
   KeyRound,
   RefreshCw,
 } from 'lucide-react';
@@ -27,11 +28,23 @@ import {
 } from '../firebase';
 
 export const SetupIntegrationPanel: React.FC = () => {
-  const { seedSampleDataToFirestore, spreadsheetUrl, firestoreConnected, firestoreHealth } = useHumas();
+  const {
+    seedSampleDataToFirestore,
+    spreadsheetUrl,
+    firestoreConnected,
+    firestoreHealth,
+    driveConnected,
+    driveConnectedEmail,
+    connectGoogleDrive,
+    testGasDriveAccess,
+  } = useHumas();
   const [gasUrlInput, setGasUrlInput] = useState(getGasWebAppUrl());
   const [gasConfigured, setGasConfigured] = useState(isGasConfigured());
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedEnv, setCopiedEnv] = useState(false);
+  const [connectingDrive, setConnectingDrive] = useState(false);
+  const [driveTestMsg, setDriveTestMsg] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
+  const [testingGasDrive, setTestingGasDrive] = useState(false);
   const [testStatus, setTestStatus] = useState<{
     type: 'idle' | 'loading' | 'ok' | 'error';
     message: string;
@@ -175,8 +188,110 @@ VITE_FIREBASE_DATABASE_ID="(default)"`;
     }
   };
 
+  const handleConnectDrive = async () => {
+    setDriveTestMsg(null);
+    setConnectingDrive(true);
+    try {
+      const res = await connectGoogleDrive();
+      setDriveTestMsg({
+        type: 'ok',
+        text: `Google Drive Langsung terhubung (${res.email || 'Aktif'}). Semua unggahan foto & PDF akan langsung masuk ke Google Drive Anda.`,
+      });
+    } catch (err) {
+      setDriveTestMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menghubungkan akses Google Drive.',
+      });
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
+
+  const handleTestGasDrive = async () => {
+    setDriveTestMsg(null);
+    setTestingGasDrive(true);
+    try {
+      const res = await testGasDriveAccess(gasUrlInput.trim() || getGasWebAppUrl());
+      setDriveTestMsg({
+        type: res.ok ? 'ok' : 'error',
+        text: res.message,
+      });
+    } catch (err) {
+      setDriveTestMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menguji izin Drive pada Apps Script.',
+      });
+    } finally {
+      setTestingGasDrive(false);
+    }
+  };
+
   return (
     <div className="space-y-8">
+      {/* 0. Direct Google Drive Storage Connection */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <HardDriveUpload className="w-5 h-5 text-[#0284C7] shrink-0 mt-0.5" />
+            <div>
+              <h3 className="font-display text-lg font-bold text-[#0F172A] dark:text-white">
+                Penyimpanan Google Drive Langsung
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                Status:{' '}
+                <strong
+                  className={
+                    driveConnected
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }
+                >
+                  {driveConnected
+                    ? `Terhubung Langsung (${driveConnectedEmail || 'Aktif'})`
+                    : 'Belum Terhubung Langsung (memakai Apps Script)'}
+                </strong>
+                . Gunakan koneksi langsung ini bila Google Apps Script menolak akses DriveApp.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleConnectDrive}
+              disabled={connectingDrive}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0284C7] hover:bg-[#0369A1] text-white text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-60"
+            >
+              <HardDriveUpload className="w-3.5 h-3.5" />
+              <span>
+                {connectingDrive
+                  ? 'Menghubungkan...'
+                  : driveConnected
+                    ? 'Perbarui Izin Google Drive'
+                    : 'Hubungkan Google Drive'}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {driveTestMsg && (
+          <div
+            className={`mt-4 rounded-xl border p-3.5 text-xs flex items-start gap-2 font-medium ${
+              driveTestMsg.type === 'error'
+                ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200'
+                : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+            }`}
+          >
+            {driveTestMsg.type === 'error' ? (
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+            )}
+            <span className="leading-relaxed">{driveTestMsg.text}</span>
+          </div>
+        )}
+      </div>
+
       {/* 1. Endpoint Google Apps Script Configuration */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
         <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
@@ -243,6 +358,15 @@ VITE_FIREBASE_DATABASE_ID="(default)"`;
             >
               <RefreshCw className={`w-3.5 h-3.5 ${testStatus.type === 'loading' ? 'animate-spin' : ''}`} />
               <span>{testStatus.type === 'loading' ? 'Menguji...' : 'Uji Koneksi'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleTestGasDrive}
+              disabled={testingGasDrive}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-[#0F172A] dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+            >
+              <HardDriveUpload className="w-3.5 h-3.5 text-[#0284C7]" />
+              <span>{testingGasDrive ? 'Menguji Drive...' : 'Tes Izin Drive GAS'}</span>
             </button>
           </div>
         </form>

@@ -6,7 +6,9 @@ import {
   getAuth,
   inMemoryPersistence,
   initializeAuth,
+  onAuthStateChanged,
   setPersistence,
+  signInWithPopup,
 } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
 import firebaseAppletConfig from '../firebase-applet-config.json';
@@ -30,7 +32,18 @@ const envDatabaseId = cleanEnv(import.meta.env.VITE_FIREBASE_DATABASE_ID);
 
 export const usingEnvFirebaseOverride = Boolean(envApiKey && envProjectId && envAppId);
 
-export const activeFirebaseConfig = usingEnvFirebaseOverride
+export const activeFirebaseConfig: {
+  projectId: string;
+  appId: string;
+  apiKey: string;
+  authDomain: string;
+  firestoreDatabaseId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  measurementId: string;
+  oAuthClientId: string;
+  recaptchaSiteKey: string;
+} = usingEnvFirebaseOverride
   ? {
       projectId: envProjectId,
       appId: envAppId,
@@ -43,7 +56,11 @@ export const activeFirebaseConfig = usingEnvFirebaseOverride
       oAuthClientId: '',
       recaptchaSiteKey: '',
     }
-  : firebaseAppletConfig;
+  : {
+      ...firebaseAppletConfig,
+      firestoreDatabaseId:
+        (firebaseAppletConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || '(default)',
+    };
 
 export const isFirebaseConfigValid = Boolean(
   activeFirebaseConfig.apiKey &&
@@ -74,12 +91,100 @@ if (typeof window !== 'undefined') {
   });
 }
 
+export const WORKSPACE_DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'];
+
 export const googleProvider = new GoogleAuthProvider();
+WORKSPACE_DRIVE_SCOPES.forEach((scope) => googleProvider.addScope(scope));
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const facebookProvider = new FacebookAuthProvider();
 facebookProvider.addScope('email');
 facebookProvider.setCustomParameters({ display: 'popup' });
+
+// Strictly in-memory OAuth access token cache for Google Drive uploads (never stored in localStorage/sessionStorage)
+let cachedDriveAccessToken: string | null = null;
+let cachedDriveAccountEmail: string | null = null;
+const driveTokenListeners = new Set<() => void>();
+
+function notifyDriveTokenListeners() {
+  driveTokenListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
+
+export function setCachedDriveAccessToken(token: string | null, email?: string | null): void {
+  cachedDriveAccessToken = token && token.trim() ? token.trim() : null;
+  cachedDriveAccountEmail = cachedDriveAccessToken && email ? email.trim().toLowerCase() : null;
+  notifyDriveTokenListeners();
+}
+
+export function clearCachedDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+  cachedDriveAccountEmail = null;
+  notifyDriveTokenListeners();
+}
+
+export function getCachedDriveAccessToken(): string | null {
+  return cachedDriveAccessToken;
+}
+
+export function getCachedDriveAccountEmail(): string | null {
+  return cachedDriveAccountEmail;
+}
+
+export function subscribeDriveTokenState(listener: () => void): () => void {
+  driveTokenListeners.add(listener);
+  return () => {
+    driveTokenListeners.delete(listener);
+  };
+}
+
+if (typeof window !== 'undefined') {
+  onAuthStateChanged(auth, (fbUser) => {
+    if (!fbUser) {
+      if (cachedDriveAccessToken) {
+        clearCachedDriveAccessToken();
+      }
+    }
+  });
+}
+
+export async function requestGoogleDriveAccessToken(loginHint?: string): Promise<{
+  accessToken: string;
+  email: string;
+}> {
+  const driveProvider = new GoogleAuthProvider();
+  WORKSPACE_DRIVE_SCOPES.forEach((scope) => driveProvider.addScope(scope));
+  if (loginHint && loginHint.trim()) {
+    driveProvider.setCustomParameters({
+      prompt: 'select_account',
+      login_hint: loginHint.trim(),
+    });
+  } else {
+    driveProvider.setCustomParameters({ prompt: 'select_account' });
+  }
+
+  const result = await signInWithPopup(auth, driveProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    throw new Error(
+      'Token akses Google Drive tidak diterima dari jendela masuk Google. Silakan coba lagi dan centang izin Google Drive.'
+    );
+  }
+  const email = (
+    result.user.email ||
+    result.user.providerData?.find((p) => Boolean(p?.email))?.email ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  setCachedDriveAccessToken(credential.accessToken, email);
+  return { accessToken: credential.accessToken, email };
+}
 
 export function getSecondaryAuth() {
   const existing = getApps().find((a) => a.name === 'AdminProvisioner');

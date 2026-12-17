@@ -134,9 +134,9 @@ export const RoleManagementPanel: React.FC = () => {
       if (directoryFilter === 'humas' && acc.role !== 'humas') return false;
       if (!q) return true;
       return (
-        acc.name.toLowerCase().includes(q) ||
-        acc.email.toLowerCase().includes(q) ||
-        acc.uid.toLowerCase().includes(q)
+        (acc.name || '').toLowerCase().includes(q) ||
+        (acc.email || '').toLowerCase().includes(q) ||
+        (acc.uid || '').toLowerCase().includes(q)
       );
     });
   }, [staffAccounts, searchTerm, directoryFilter]);
@@ -146,7 +146,7 @@ export const RoleManagementPanel: React.FC = () => {
     const q = searchTerm.trim().toLowerCase();
     return roleInvites.filter((inv) => {
       if (!q) return true;
-      return inv.name.toLowerCase().includes(q) || inv.email.toLowerCase().includes(q);
+      return (inv.name || '').toLowerCase().includes(q) || (inv.email || '').toLowerCase().includes(q);
     });
   }, [roleInvites, searchTerm, directoryFilter]);
 
@@ -176,23 +176,23 @@ export const RoleManagementPanel: React.FC = () => {
       { uid: string; email: string; name: string; source: 'aktif' | 'permintaan' }
     >();
     staffAccounts.forEach((acc) => {
-      const cleanEmail = acc.email.trim().toLowerCase();
+      const cleanEmail = (acc.email || '').trim().toLowerCase();
       if (cleanEmail && cleanEmail !== PRIMARY_ADMIN_EMAIL) {
         byEmail.set(cleanEmail, {
           uid: acc.uid,
           email: cleanEmail,
-          name: acc.name,
+          name: acc.name || cleanEmail,
           source: 'aktif',
         });
       }
     });
     roleRequests.forEach((req) => {
-      const cleanEmail = req.email.trim().toLowerCase();
+      const cleanEmail = (req.email || '').trim().toLowerCase();
       if (cleanEmail && cleanEmail !== PRIMARY_ADMIN_EMAIL && !byEmail.has(cleanEmail)) {
         byEmail.set(cleanEmail, {
           uid: req.uid,
           email: cleanEmail,
-          name: req.name,
+          name: req.name || cleanEmail,
           source: 'permintaan',
         });
       }
@@ -610,7 +610,7 @@ export const RoleManagementPanel: React.FC = () => {
 
           <div className="divide-y divide-slate-200 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800">
             {pendingRequests.map((req) => {
-              const askedAdmin = req.requestedNote.toLowerCase().includes('admin');
+              const askedAdmin = (req.requestedNote || '').toLowerCase().includes('admin');
               return (
                 <div
                   key={req.uid}

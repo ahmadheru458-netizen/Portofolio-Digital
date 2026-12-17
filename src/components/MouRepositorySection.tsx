@@ -68,9 +68,9 @@ export const MouRepositorySection: React.FC = () => {
       const matchStatus = selectedStatus === 'Semua Status' || item.status === selectedStatus;
       const matchQuery =
         !q ||
-        item.partnerName.toLowerCase().includes(q) ||
-        item.mouNumber.toLowerCase().includes(q) ||
-        item.scope.toLowerCase().includes(q);
+        (item.partnerName || '').toLowerCase().includes(q) ||
+        (item.mouNumber || '').toLowerCase().includes(q) ||
+        (item.scope || '').toLowerCase().includes(q);
       return matchCat && matchStatus && matchQuery;
     });
   }, [mouList, searchTerm, selectedCategory, selectedStatus]);
@@ -283,7 +283,7 @@ export const MouRepositorySection: React.FC = () => {
             </div>
 
             <div className="flex-1 bg-slate-100 dark:bg-slate-950 overflow-auto">
-              {previewMou.pdfPreviewUrl && !previewMou.pdfDriveId.startsWith('sim_') ? (
+              {previewMou.pdfPreviewUrl && !(previewMou.pdfDriveId || '').startsWith('sim_') ? (
                 <iframe
                   title={`Pratinjau PDF MoU ${previewMou.partnerName}`}
                   src={previewMou.pdfPreviewUrl}

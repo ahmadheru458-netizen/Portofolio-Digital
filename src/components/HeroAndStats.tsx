@@ -9,7 +9,10 @@ export const HeroAndStats: React.FC = () => {
 
   const activePartnerCount = mouList.filter((m) => m.status === 'Aktif').length;
   const archivedMouCount = mouList.length;
-  const totalPhotosCount = galleryList.reduce((acc, item) => acc + item.images.length, 0);
+  const totalPhotosCount = galleryList.reduce(
+    (acc, item) => acc + (Array.isArray(item.images) ? item.images.length : 0),
+    0
+  );
   const totalPublicationsCount = publicationList.length;
 
   const stats = [

@@ -81,7 +81,10 @@ export const SpreadsheetRecapPanel: React.FC<{
     const mouAktif = mouList.filter((m) => m.status === 'Aktif').length;
     const mouSegera = mouList.filter((m) => m.status === 'Segera Berakhir').length;
     const mouBerakhir = mouList.filter((m) => m.status === 'Berakhir').length;
-    const totalFoto = galleryList.reduce((sum, g) => sum + g.images.length, 0);
+    const totalFoto = galleryList.reduce(
+      (sum, g) => sum + (Array.isArray(g.images) ? g.images.length : 0),
+      0
+    );
     const inquiryBaru = inquiryList.filter((q) => q.status === 'Baru').length;
 
     const mouByCategory = PARTNER_CATEGORIES.map((cat) => {
@@ -92,7 +95,10 @@ export const SpreadsheetRecapPanel: React.FC<{
 
     const galleryByCategory = GALLERY_CATEGORIES.map((cat) => {
       const items = galleryList.filter((g) => g.category === cat);
-      const photos = items.reduce((sum, g) => sum + g.images.length, 0);
+      const photos = items.reduce(
+        (sum, g) => sum + (Array.isArray(g.images) ? g.images.length : 0),
+        0
+      );
       return { category: cat, count: items.length, photos };
     });
 
@@ -209,8 +215,9 @@ export const SpreadsheetRecapPanel: React.FC<{
         .join(',')
     );
     galleryList.forEach((g) => {
+      const imgCount = Array.isArray(g.images) ? g.images.length : 0;
       lines.push(
-        [g.title, g.category, g.eventDate, g.location, g.images.length, g.description]
+        [g.title, g.category, g.eventDate, g.location, imgCount, g.description]
           .map(csvCell)
           .join(',')
       );

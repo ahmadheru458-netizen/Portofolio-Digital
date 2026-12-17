@@ -88,14 +88,22 @@ function doGet() {
   });
 }
 
-// Jalankan fungsi ini sekali di editor Apps Script untuk memberi izin Drive & Spreadsheet
+// Jalankan fungsi ini sekali di editor Apps Script untuk memberi izin Drive, Spreadsheet, & UrlFetch
 function cekIzinDrive() {
   var root = DriveApp.getRootFolder();
   var folder = getOrCreateTargetFolder('mou_pdf');
+  var probeBlob = Utilities.newBlob('HumasLoka Drive Probe ' + new Date().toISOString(), 'text/plain', '__humasloka_probe.txt');
+  var probeFile = folder.createFile(probeBlob);
+  probeFile.setTrashed(true);
   var ss = getOrCreateSpreadsheet();
   ensureAllSheetsStructure(ss);
+  try {
+    UrlFetchApp.getRequest('https://identitytoolkit.googleapis.com/');
+  } catch (urlErr) {
+    Logger.log('Peringatan UrlFetchApp: ' + urlErr);
+  }
   Logger.log(
-    'Akses Drive & Spreadsheet aktif. Root: ' + root.getName() +
+    'Akses Drive, Spreadsheet & UrlFetchApp aktif. Root: ' + root.getName() +
     ' | Folder target: ' + folder.getName() +
     ' | Sheet: ' + ss.getUrl()
   );
@@ -171,6 +179,10 @@ function doPost(e) {
     if (action === 'delete_record') {
       requireWriteAuthorization_(body, 'delete_record');
       return handleDeleteRecord(body);
+    }
+    if (action === 'test_drive') {
+      requireWriteAuthorization_(body, 'test_drive');
+      return handleTestDrive();
     }
 
     requireWriteAuthorization_(body, 'upload');
@@ -359,6 +371,12 @@ function verifyFirebaseIdTokenIfPresent_(body) {
     }
     return null;
   } catch (e) {
+    var errMsg = e && e.message ? e.message : String(e);
+    if (/urlfetchapp|permission|izin untuk memanggil|specified permissions/i.test(errMsg)) {
+      throw new Error(
+        'Izin UrlFetchApp belum diberikan di Google Apps Script (' + errMsg + '). Jalankan fungsi "cekIzinDrive" di script.google.com lalu Deploy New version.'
+      );
+    }
     return null;
   }
 }
@@ -1224,6 +1242,30 @@ function applySafeDriveSharing_(file) {
       };
     }
   }
+}
+
+function handleTestDrive() {
+  var targetFolder = getOrCreateTargetFolder('mou_pdf');
+  var probeBlob = Utilities.newBlob(
+    'HumasLoka Drive Test ' + new Date().toISOString(),
+    'text/plain',
+    '__humasloka_test_' + Date.now() + '.txt'
+  );
+  var probeFile = createBlobFileSafe_(targetFolder, probeBlob);
+  var shareInfo = applySafeDriveSharing_(probeFile);
+  var folderName = targetFolder.getName();
+  try {
+    probeFile.setTrashed(true);
+  } catch (e) {
+    // Abaikan jika gagal memindahkan file uji ke sampah
+  }
+  return jsonResponse({
+    status: 'success',
+    driveReady: true,
+    folderName: folderName,
+    sharingMode: shareInfo.mode,
+    sharingWarning: shareInfo.warning,
+  });
 }
 
 function handleUpload(body) {

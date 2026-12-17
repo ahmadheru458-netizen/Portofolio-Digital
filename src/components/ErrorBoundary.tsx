@@ -42,6 +42,12 @@ export class ErrorBoundary extends Component<Props, State> {
     this.setState({ hasError: false, errorMessage: '' });
   };
 
+  private handleReloadPage = (): void => {
+    if (typeof window !== 'undefined') {
+      window.location.reload();
+    }
+  };
+
   private handleSignOutAndReset = async (): Promise<void> => {
     try {
       await signOut(auth);
@@ -72,7 +78,15 @@ export class ErrorBoundary extends Component<Props, State> {
                 className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0F172A] dark:bg-[#0284C7] text-white text-sm font-medium hover:opacity-90 transition-opacity whitespace-nowrap cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4" />
-                <span>Muat Ulang Tampilan</span>
+                <span>Pulihkan Tampilan</span>
+              </button>
+              <button
+                type="button"
+                onClick={this.handleReloadPage}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Muat Ulang Halaman</span>
               </button>
               <button
                 type="button"

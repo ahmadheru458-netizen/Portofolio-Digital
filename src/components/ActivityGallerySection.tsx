@@ -27,15 +27,14 @@ export const ActivityGallerySection: React.FC = () => {
 
   useEffect(() => {
     if (!lightboxItem) return;
+    const total = Array.isArray(lightboxItem.images) ? lightboxItem.images.length : 0;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setLightboxItem(null);
-      } else if (e.key === 'ArrowRight' && lightboxItem.images.length > 1) {
-        setActiveImageIndex((idx) => (idx + 1) % lightboxItem.images.length);
-      } else if (e.key === 'ArrowLeft' && lightboxItem.images.length > 1) {
-        setActiveImageIndex(
-          (idx) => (idx - 1 + lightboxItem.images.length) % lightboxItem.images.length
-        );
+      } else if (e.key === 'ArrowRight' && total > 1) {
+        setActiveImageIndex((idx) => (idx + 1) % total);
+      } else if (e.key === 'ArrowLeft' && total > 1) {
+        setActiveImageIndex((idx) => (idx - 1 + total) % total);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -101,7 +100,8 @@ export const ActivityGallerySection: React.FC = () => {
         ) : (
           <div className="columns-1 sm:columns-2 lg:columns-3 gap-6 space-y-6">
             {filteredGallery.map((item) => {
-              const cover = item.images[0];
+              const safeImages = Array.isArray(item.images) ? item.images : [];
+              const cover = safeImages[0];
               const isBroken = !cover?.url || brokenImages[item.id];
               return (
                 <article
@@ -135,10 +135,10 @@ export const ActivityGallerySection: React.FC = () => {
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums">{item.eventDate}</span>
-                      {item.images.length > 1 && (
+                      {safeImages.length > 1 && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="tabular-nums">{item.images.length} foto</span>
+                          <span className="tabular-nums">{safeImages.length} foto</span>
                         </>
                       )}
                     </div>
@@ -176,76 +176,76 @@ export const ActivityGallerySection: React.FC = () => {
             className="w-full max-w-4xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="relative bg-slate-950 aspect-[16/10] flex items-center justify-center">
-              {lightboxItem.images[activeImageIndex]?.url ? (
-                <img
-                  src={lightboxItem.images[activeImageIndex].url}
-                  alt={`${lightboxItem.title} - foto ${activeImageIndex + 1}`}
-                  referrerPolicy="no-referrer"
-                  className="max-h-full max-w-full object-contain"
-                />
-              ) : (
-                <div className="text-slate-400 flex flex-col items-center gap-2">
-                  <Camera className="w-10 h-10" />
-                  <span className="text-sm">Pratinjau foto tidak tersedia</span>
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setLightboxItem(null)}
-                aria-label="Tutup lightbox"
-                className="absolute top-4 right-4 p-2 rounded-lg bg-slate-900/75 text-white hover:bg-slate-900 transition-colors cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-
-              {lightboxItem.images.length > 1 && (
+            {(() => {
+              const lbImages = Array.isArray(lightboxItem.images) ? lightboxItem.images : [];
+              const currentImg = lbImages[activeImageIndex];
+              return (
                 <>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setActiveImageIndex(
-                        (idx) =>
-                          (idx - 1 + lightboxItem.images.length) % lightboxItem.images.length
-                      )
-                    }
-                    aria-label="Foto sebelumnya"
-                    className="absolute left-4 top-1/2 -translate-y-1/2 p-2 rounded-lg bg-slate-900/75 text-white hover:bg-slate-900 cursor-pointer"
-                  >
-                    <ChevronLeft className="w-5 h-5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setActiveImageIndex((idx) => (idx + 1) % lightboxItem.images.length)
-                    }
-                    aria-label="Foto berikutnya"
-                    className="absolute right-4 top-1/2 -translate-y-1/2 p-2 rounded-lg bg-slate-900/75 text-white hover:bg-slate-900 cursor-pointer"
-                  >
-                    <ChevronRight className="w-5 h-5" />
-                  </button>
-                </>
-              )}
-            </div>
+                  <div className="relative bg-slate-950 aspect-[16/10] flex items-center justify-center">
+                    {currentImg?.url ? (
+                      <img
+                        src={currentImg.url}
+                        alt={`${lightboxItem.title} - foto ${activeImageIndex + 1}`}
+                        referrerPolicy="no-referrer"
+                        className="max-h-full max-w-full object-contain"
+                      />
+                    ) : (
+                      <div className="text-slate-400 flex flex-col items-center gap-2">
+                        <Camera className="w-10 h-10" />
+                        <span className="text-sm">Pratinjau foto tidak tersedia</span>
+                      </div>
+                    )}
 
-            <div className="p-6">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-[#0284C7] dark:text-sky-400">
-                    {lightboxItem.category}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums">{lightboxItem.eventDate}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{lightboxItem.location}</span>
-                </div>
-                {lightboxItem.images.length > 1 && (
-                  <span className="font-mono tabular-nums">
-                    Foto {activeImageIndex + 1} / {lightboxItem.images.length}
-                  </span>
-                )}
-              </div>
+                    <button
+                      type="button"
+                      onClick={() => setLightboxItem(null)}
+                      aria-label="Tutup lightbox"
+                      className="absolute top-4 right-4 p-2 rounded-lg bg-slate-900/75 text-white hover:bg-slate-900 transition-colors cursor-pointer"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+
+                    {lbImages.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveImageIndex((idx) => (idx - 1 + lbImages.length) % lbImages.length)
+                          }
+                          aria-label="Foto sebelumnya"
+                          className="absolute left-4 top-1/2 -translate-y-1/2 p-2 rounded-lg bg-slate-900/75 text-white hover:bg-slate-900 cursor-pointer"
+                        >
+                          <ChevronLeft className="w-5 h-5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveImageIndex((idx) => (idx + 1) % lbImages.length)}
+                          aria-label="Foto berikutnya"
+                          className="absolute right-4 top-1/2 -translate-y-1/2 p-2 rounded-lg bg-slate-900/75 text-white hover:bg-slate-900 cursor-pointer"
+                        >
+                          <ChevronRight className="w-5 h-5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-[#0284C7] dark:text-sky-400">
+                          {lightboxItem.category}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">{lightboxItem.eventDate}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{lightboxItem.location}</span>
+                      </div>
+                      {lbImages.length > 1 && (
+                        <span className="font-mono tabular-nums">
+                          Foto {activeImageIndex + 1} / {lbImages.length}
+                        </span>
+                      )}
+                    </div>
 
               <h3 className="font-display text-xl font-bold text-[#0F172A] dark:text-white mt-2">
                 {lightboxItem.title}
@@ -254,6 +254,9 @@ export const ActivityGallerySection: React.FC = () => {
                 {lightboxItem.description}
               </p>
             </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       )}

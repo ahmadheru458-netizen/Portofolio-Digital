@@ -514,11 +514,233 @@ export function fileToBase64(file: File): Promise<string> {
   });
 }
 
+const DRIVE_SUBFOLDER_LABELS: Record<DriveFileFolder, string> = {
+  mou_pdf: '01_Dokumen_MoU_PDF',
+  partner_logos: '02_Logo_Mitra',
+  activity_gallery: '03_Galeri_Kegiatan',
+  publication_proofs: '04_Bukti_Publikasi',
+};
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function ensureDriveApiFolder(
+  folderName: string,
+  accessToken: string,
+  parentId?: string
+): Promise<string> {
+  const safeName = folderName.replace(/'/g, "\\'");
+  const qParts = [
+    `name='${safeName}'`,
+    `mimeType='application/vnd.google-apps.folder'`,
+    'trashed=false',
+  ];
+  if (parentId) {
+    qParts.push(`'${parentId}' in parents`);
+  }
+  const searchUrl =
+    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qParts.join(' and '))}` +
+    `&fields=files(id,name)&pageSize=1`;
+
+  const listRes = await fetchWithTimeout(
+    searchUrl,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+    15000
+  );
+
+  if (listRes.status === 401) {
+    const err = new Error('Sesi akses Google Drive telah berakhir. Hubungkan kembali Google Drive.');
+    (err as Error & { code?: string }).code = 'drive_token_expired';
+    throw err;
+  }
+
+  if (listRes.ok) {
+    const listJson = (await listRes.json()) as { files?: Array<{ id?: string }> };
+    const existingId = listJson.files?.[0]?.id;
+    if (existingId) return existingId;
+  }
+
+  const createRes = await fetchWithTimeout(
+    'https://www.googleapis.com/drive/v3/files?fields=id',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: folderName,
+        mimeType: 'application/vnd.google-apps.folder',
+        ...(parentId ? { parents: [parentId] } : {}),
+      }),
+    },
+    15000
+  );
+
+  if (createRes.status === 401) {
+    const err = new Error('Sesi akses Google Drive telah berakhir. Hubungkan kembali Google Drive.');
+    (err as Error & { code?: string }).code = 'drive_token_expired';
+    throw err;
+  }
+
+  if (!createRes.ok) {
+    const errBody = await createRes.text().catch(() => '');
+    throw new Error(`Gagal membuat folder Drive (${createRes.status}): ${errBody.slice(0, 160)}`);
+  }
+
+  const created = (await createRes.json()) as { id?: string };
+  if (!created.id) {
+    throw new Error('Google Drive API tidak mengembalikan ID folder.');
+  }
+  return created.id;
+}
+
+async function uploadDirectlyToGoogleDriveApi(
+  prepared: { base64Data: string; mimeType: string; fileName: string },
+  folder: DriveFileFolder,
+  accessToken: string,
+  onProgress?: (percent: number, label: string) => void
+): Promise<DriveUploadResult> {
+  onProgress?.(35, 'Menyiapkan folder HumasLoka_Arsip di Google Drive...');
+
+  let parentFolderId: string | undefined;
+  try {
+    const rootId = await ensureDriveApiFolder('HumasLoka_Arsip', accessToken);
+    const subName = DRIVE_SUBFOLDER_LABELS[folder] || '99_Lainnya_HumasLoka';
+    parentFolderId = await ensureDriveApiFolder(subName, accessToken, rootId);
+  } catch (err) {
+    const code = (err as Error & { code?: string })?.code;
+    if (code === 'drive_token_expired') throw err;
+    // Fallback gracefully to My Drive root if subfolder creation fails
+    parentFolderId = undefined;
+  }
+
+  onProgress?.(60, `Mengunggah ${prepared.fileName} langsung ke Google Drive...`);
+
+  const metadata = {
+    name: prepared.fileName,
+    ...(parentFolderId ? { parents: [parentFolderId] } : {}),
+  };
+
+  const boundary = `-------HumasLokaBoundary${Date.now().toString(36)}`;
+  const metaPart =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: ${prepared.mimeType || 'application/octet-stream'}\r\n\r\n`;
+  const endPart = `\r\n--${boundary}--`;
+
+  const fileBytes = base64ToUint8Array(prepared.base64Data);
+  const fileBuffer = new Uint8Array(fileBytes).buffer;
+  const multipartBlob = new Blob([metaPart, fileBuffer, endPart], {
+    type: `multipart/related; boundary=${boundary}`,
+  });
+
+  const uploadRes = await fetchWithTimeout(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: multipartBlob,
+    },
+    45000
+  );
+
+  if (uploadRes.status === 401) {
+    const err = new Error('Sesi akses Google Drive telah berakhir. Hubungkan kembali Google Drive.');
+    (err as Error & { code?: string }).code = 'drive_token_expired';
+    throw err;
+  }
+
+  if (!uploadRes.ok) {
+    const rawText = await uploadRes.text().catch(() => '');
+    let msg = rawText;
+    try {
+      const parsedErr = JSON.parse(rawText) as { error?: { message?: string } };
+      if (parsedErr?.error?.message) msg = parsedErr.error.message;
+    } catch {
+      // keep rawText
+    }
+    const apiErr = new Error(
+      `Unggah Google Drive API gagal (${uploadRes.status}): ${msg || 'Akses ditolak'}`
+    );
+    if (uploadRes.status === 403) {
+      (apiErr as Error & { code?: string }).code = 'drive_oauth_denied';
+    }
+    throw apiErr;
+  }
+
+  const uploaded = (await uploadRes.json()) as {
+    id?: string;
+    name?: string;
+    mimeType?: string;
+  };
+  if (!uploaded.id) {
+    throw new Error('Google Drive tidak mengembalikan ID berkas setelah unggahan.');
+  }
+
+  onProgress?.(88, 'Mengatur akses pratinjau Google Drive...');
+
+  let sharingMode = 'owner_only';
+  let sharingWarning = '';
+  try {
+    const permRes = await fetchWithTimeout(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(uploaded.id)}/permissions`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ role: 'reader', type: 'anyone' }),
+      },
+      12000
+    );
+    if (permRes.ok) {
+      sharingMode = 'anyone_with_link';
+    } else {
+      sharingWarning =
+        'Berkas tersimpan di Google Drive Anda; kebijakan domain mungkin membatasi pratinjau publik otomatis.';
+    }
+  } catch {
+    sharingWarning =
+      'Berkas tersimpan di Google Drive Anda; pengaturan berbagi publik tidak dapat diterapkan otomatis.';
+  }
+
+  onProgress?.(100, 'Berhasil diunggah langsung ke Google Drive.');
+
+  return {
+    success: true,
+    fileId: uploaded.id,
+    fileName: uploaded.name || prepared.fileName,
+    mimeType: uploaded.mimeType || prepared.mimeType,
+    previewUrl: getDrivePdfPreviewUrl(uploaded.id),
+    imageUrl: getDriveImageViewUrl(uploaded.id),
+    sharingMode,
+    sharingWarning,
+    simulated: false,
+  };
+}
+
 export async function uploadFileToDrive(
   file: File,
   folder: DriveFileFolder,
   onProgress?: (percent: number, label: string) => void,
-  authCtx?: GasAuthContext
+  authCtx?: GasAuthContext,
+  driveAccessToken?: string | null,
+  onDriveTokenExpired?: () => void
 ): Promise<DriveUploadResult> {
   const maxBytes = 15 * 1024 * 1024;
   if (file.size > maxBytes) {
@@ -527,6 +749,30 @@ export async function uploadFileToDrive(
 
   onProgress?.(15, `Mengoptimalkan ${file.name} untuk unggahan Drive...`);
   const prepared = await compressImageForDrive(file);
+
+  // Jalur Utama 1: Google Drive REST API langsung jika user sudah menghubungkan izin Google Drive
+  if (driveAccessToken && driveAccessToken.trim()) {
+    try {
+      return await uploadDirectlyToGoogleDriveApi(
+        prepared,
+        folder,
+        driveAccessToken.trim(),
+        onProgress
+      );
+    } catch (directErr) {
+      const code = (directErr as Error & { code?: string })?.code;
+      if (code === 'drive_token_expired') {
+        onDriveTokenExpired?.();
+        const gasUrlFallback = getGasWebAppUrl();
+        if (!gasUrlFallback) {
+          throw directErr;
+        }
+        onProgress?.(40, 'Token Drive perlu diperbarui; mencoba via Google Apps Script...');
+      } else {
+        throw directErr;
+      }
+    }
+  }
 
   const gasUrl = getGasWebAppUrl();
   if (!gasUrl) {
@@ -604,18 +850,16 @@ export async function uploadFileToDrive(
   try {
     json = await response.json();
   } catch {
-    throw new Error('Respons Google Apps Script bukan JSON yang valid. Pastikan Web App di-deploy dengan akses "Anyone".');
+    throw new Error(
+      'Respons Google Apps Script bukan JSON yang valid. Pastikan Web App di-deploy dengan akses "Anyone".'
+    );
   }
 
   if (json.status !== 'success' || !json.fileId) {
     const rawErr = json.error || 'Google Apps Script gagal menyimpan berkas ke Google Drive.';
     if (/driveapp|akses ditolak|access denied|permission|izin untuk memanggil/i.test(rawErr)) {
       const driveErr = new Error(
-        `Akses Google Drive ditolak oleh Google Apps Script (${rawErr}). ` +
-        `Solusi: (1) Salin Code.gs terbaru lalu tempel di script.google.com, ` +
-        `(2) Jalankan fungsi "cekIzinDrive" 1x & beri izin (Allow), ` +
-        `(3) Deploy -> Manage deployments -> Edit -> Version: New version. ` +
-        `Atau gunakan kolom tautan URL langsung (https://...) di bawah.`
+        `Google Apps Script menolak akses Drive (${rawErr}). Klik tombol "Hubungkan Google Drive & Lanjutkan Unggah" di bawah untuk mengunggah langsung ke Google Drive Anda tanpa melalui Apps Script.`
       );
       (driveErr as Error & { code?: string }).code = 'drive_access_denied';
       throw driveErr;
@@ -638,8 +882,76 @@ export async function uploadFileToDrive(
   };
 }
 
-export async function deleteDriveFile(fileId: string, authCtx?: GasAuthContext): Promise<void> {
+export async function testGasDrivePermission(
+  rawUrl: string,
+  authCtx?: GasAuthContext
+): Promise<{ ok: boolean; message: string }> {
+  const validation = validateGasWebAppUrl(rawUrl);
+  if (!validation.valid) {
+    return { ok: false, message: validation.error || 'URL Web App tidak valid.' };
+  }
+  try {
+    const res = await postGasJson(validation.normalizedUrl, {
+      action: 'test_drive',
+      ...(authCtx || {}),
+    });
+    if (!res.ok) {
+      return { ok: false, message: `Endpoint mengembalikan HTTP ${res.status}.` };
+    }
+    const json = (await res.json()) as {
+      status?: string;
+      driveReady?: boolean;
+      folderName?: string;
+      sharingMode?: string;
+      error?: string;
+    };
+    if (json.status === 'success' && json.driveReady) {
+      return {
+        ok: true,
+        message: `Izin DriveApp pada Google Apps Script aktif (folder: ${json.folderName || '01_Dokumen_MoU_PDF'}).`,
+      };
+    }
+    if (json.error && /Data Base64 berkas tidak ditemukan/i.test(json.error)) {
+      return {
+        ok: false,
+        message: 'Code.gs pada script.google.com masih versi lama. Salin Code.gs terbaru & Deploy New version.',
+      };
+    }
+    return {
+      ok: false,
+      message: json.error || 'Izin DriveApp pada Apps Script belum aktif.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Gagal menguji izin Drive Apps Script.',
+    };
+  }
+}
+
+export async function deleteDriveFile(
+  fileId: string,
+  authCtx?: GasAuthContext,
+  driveAccessToken?: string | null
+): Promise<void> {
   if (!fileId || fileId.startsWith('sim_')) return;
+
+  if (driveAccessToken && driveAccessToken.trim()) {
+    try {
+      const res = await fetchWithTimeout(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${driveAccessToken.trim()}` },
+        },
+        12000
+      );
+      if (res.ok || res.status === 404) return;
+    } catch {
+      // Fallback to GAS delete
+    }
+  }
+
   const gasUrl = getGasWebAppUrl();
   if (!gasUrl) return;
 

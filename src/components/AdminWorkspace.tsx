@@ -97,6 +97,9 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     sheetRefreshing,
     lastSheetRefreshAt,
     refreshSpreadsheetNow,
+    driveConnected,
+    driveConnectedEmail,
+    connectGoogleDrive,
     uploadAssetToDrive,
     saveMouPartner,
     removeMouPartner,
@@ -113,6 +116,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
   const [inboxError, setInboxError] = useState('');
   const [firebaseConnecting, setFirebaseConnecting] = useState(false);
   const [firebaseBanner, setFirebaseBanner] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
+  const [connectingDrive, setConnectingDrive] = useState(false);
 
   // --- Confirm Delete State ---
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
@@ -254,6 +258,46 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     }
   };
 
+  const handleConnectDriveHeader = async () => {
+    setFirebaseBanner(null);
+    setConnectingDrive(true);
+    try {
+      const res = await connectGoogleDrive();
+      setFirebaseBanner({
+        type: 'ok',
+        text: `Google Drive Langsung terhubung (${res.email || 'Aktif'}). Semua unggahan gambar & PDF kini langsung masuk ke Google Drive Anda.`,
+      });
+    } catch (err) {
+      setFirebaseBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menghubungkan izin Google Drive.',
+      });
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
+
+  const handleConnectDriveInModal = async (retryKind?: 'mou' | 'galeri' | 'publikasi') => {
+    setFormError('');
+    setConnectingDrive(true);
+    try {
+      await connectGoogleDrive();
+      if (retryKind === 'mou') {
+        await executeSaveMou();
+      } else if (retryKind === 'galeri') {
+        await executeSaveGallery();
+      } else if (retryKind === 'publikasi') {
+        await executeSavePublication();
+      }
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : 'Gagal menghubungkan izin akses Google Drive.'
+      );
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
+
   const openNewMouModal = () => {
     setEditingMou(null);
     setPartnerName('');
@@ -299,8 +343,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     }
   };
 
-  const handleSaveMou = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeSaveMou = async () => {
     setFormError('');
     setUploading(true);
     setUploadPercent(5);
@@ -383,8 +426,12 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     }
   };
 
-  const handleSaveGallery = async (e: React.FormEvent) => {
+  const handleSaveMou = async (e: React.FormEvent) => {
     e.preventDefault();
+    await executeSaveMou();
+  };
+
+  const executeSaveGallery = async () => {
     setFormError('');
     const manualGalUrl = galUrlInput.trim();
     if (galFiles.length === 0 && !manualGalUrl) {
@@ -449,8 +496,12 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     }
   };
 
-  const handleSavePublication = async (e: React.FormEvent) => {
+  const handleSaveGallery = async (e: React.FormEvent) => {
     e.preventDefault();
+    await executeSaveGallery();
+  };
+
+  const executeSavePublication = async () => {
     setFormError('');
     setUploading(true);
     setUploadPercent(5);
@@ -502,6 +553,11 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     } finally {
       setUploading(false);
     }
+  };
+
+  const handleSavePublication = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeSavePublication();
   };
 
   const pendingRoleCount = roleRequests.filter((r) => r.status === 'Menunggu').length;
@@ -557,7 +613,11 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
             <span aria-hidden="true">·</span>
             <span>
               Penyimpanan Drive:{' '}
-              {isGasConfigured() ? 'Aktif (Apps Script)' : 'Mode Simulasi'}
+              {driveConnected
+                ? `Google Drive Langsung (${driveConnectedEmail || 'Aktif'})`
+                : isGasConfigured()
+                  ? 'Apps Script'
+                  : 'Mode Simulasi'}
             </span>
             {lastSheetRefreshAt && (
               <>
@@ -569,12 +629,24 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {!driveConnected && (
+            <button
+              type="button"
+              disabled={connectingDrive}
+              onClick={handleConnectDriveHeader}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-xs font-semibold text-[#0284C7] dark:text-sky-300 hover:opacity-90 whitespace-nowrap cursor-pointer disabled:opacity-60"
+            >
+              <UploadCloud className="w-3.5 h-3.5" />
+              <span>{connectingDrive ? 'Menghubungkan Drive...' : 'Hubungkan Google Drive'}</span>
+            </button>
+          )}
+
           {!firebaseLinked ? (
             <button
               type="button"
               disabled={firebaseConnecting}
               onClick={handleConnectFirebase}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-xs font-semibold text-[#0284C7] dark:text-sky-300 hover:opacity-90 cursor-pointer disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-xs font-semibold text-[#0284C7] dark:text-sky-300 hover:opacity-90 whitespace-nowrap cursor-pointer disabled:opacity-60"
             >
               <Database className="w-3.5 h-3.5" />
               <span>{firebaseConnecting ? 'Menghubungkan...' : 'Hubungkan Firebase'}</span>
@@ -584,7 +656,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
               type="button"
               disabled={firebaseSyncing}
               onClick={handleSyncToFirebase}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:opacity-90 cursor-pointer disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:opacity-90 whitespace-nowrap cursor-pointer disabled:opacity-60"
             >
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>{firebaseSyncing ? 'Menyinkronkan Firebase...' : 'Sinkron ke Firebase'}</span>
@@ -818,16 +890,19 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-            {galleryList.map((g) => (
+            {galleryList.map((g) => {
+              const safeImages = Array.isArray(g.images) ? g.images : [];
+              const firstImgUrl = safeImages[0]?.url || '';
+              return (
               <div
                 key={g.id}
                 className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden flex flex-col justify-between"
               >
                 <div>
                   <div className="aspect-[16/10] bg-slate-100 dark:bg-slate-800">
-                    {g.images[0]?.url && (
+                    {firstImgUrl && (
                       <img
-                        src={g.images[0].url}
+                        src={firstImgUrl}
                         alt={g.title}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
@@ -844,7 +919,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
                   </div>
                 </div>
                 <div className="px-4 py-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500">
-                  <span>{g.images.length} foto</span>
+                  <span>{safeImages.length} foto</span>
                   <button
                     type="button"
                     onClick={() => {
@@ -866,7 +941,8 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -1219,6 +1295,27 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
                 </div>
               </div>
 
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                <span>
+                  Jalur unggahan:{' '}
+                  <strong className={driveConnected ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-700 dark:text-slate-200'}>
+                    {driveConnected
+                      ? `Google Drive Langsung (${driveConnectedEmail || 'Aktif'})`
+                      : 'Google Apps Script (disarankan Hubungkan Google Drive)'}
+                  </strong>
+                </span>
+                {!driveConnected && (
+                  <button
+                    type="button"
+                    disabled={connectingDrive || uploading}
+                    onClick={() => handleConnectDriveInModal()}
+                    className="font-semibold text-[#0284C7] dark:text-sky-400 hover:underline whitespace-nowrap cursor-pointer disabled:opacity-60"
+                  >
+                    {connectingDrive ? 'Menghubungkan...' : 'Hubungkan Google Drive'}
+                  </button>
+                )}
+              </div>
+
               {uploading && (
                 <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900/50 space-y-1.5">
                   <div className="flex items-center justify-between text-xs font-medium text-[#0284C7] dark:text-sky-400">
@@ -1235,14 +1332,27 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
               )}
 
               {formError && (
-                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300 space-y-2 leading-relaxed">
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300 space-y-2.5 leading-relaxed">
                   <p className="font-medium">{formError}</p>
-                  {/driveapp|akses.*ditolak/i.test(formError) && (
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {/driveapp|akses.*ditolak|drive_access_denied|berakhir|hubungkan google drive|drive api gagal|izin untuk memanggil/i.test(formError) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={connectingDrive || uploading}
+                        onClick={() => handleConnectDriveInModal('mou')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0284C7] hover:bg-[#0369A1] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer disabled:opacity-60"
+                      >
+                        <UploadCloud className="w-3.5 h-3.5" />
+                        <span>
+                          {connectingDrive
+                            ? 'Menghubungkan...'
+                            : 'Hubungkan Google Drive & Lanjutkan Unggah'}
+                        </span>
+                      </button>
                       <button
                         type="button"
                         onClick={handleCopyGasCodeFromModal}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F172A] dark:bg-[#0284C7] text-white text-[11px] font-semibold cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[#0F172A] dark:text-slate-100 text-[11px] font-semibold whitespace-nowrap cursor-pointer"
                       >
                         {copiedCodeFromModal ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                         <span>{copiedCodeFromModal ? 'Code.gs Tersalin' : 'Salin Code.gs Terbaru'}</span>
@@ -1390,6 +1500,27 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
                 />
               </div>
 
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                <span>
+                  Jalur unggahan:{' '}
+                  <strong className={driveConnected ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-700 dark:text-slate-200'}>
+                    {driveConnected
+                      ? `Google Drive Langsung (${driveConnectedEmail || 'Aktif'})`
+                      : 'Google Apps Script (disarankan Hubungkan Google Drive)'}
+                  </strong>
+                </span>
+                {!driveConnected && (
+                  <button
+                    type="button"
+                    disabled={connectingDrive || uploading}
+                    onClick={() => handleConnectDriveInModal()}
+                    className="font-semibold text-[#0284C7] dark:text-sky-400 hover:underline whitespace-nowrap cursor-pointer disabled:opacity-60"
+                  >
+                    {connectingDrive ? 'Menghubungkan...' : 'Hubungkan Google Drive'}
+                  </button>
+                )}
+              </div>
+
               {uploading && (
                 <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900/50 space-y-1.5">
                   <div className="flex items-center justify-between text-xs font-medium text-[#0284C7] dark:text-sky-400">
@@ -1406,14 +1537,27 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
               )}
 
               {formError && (
-                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300 space-y-2 leading-relaxed">
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300 space-y-2.5 leading-relaxed">
                   <p className="font-medium">{formError}</p>
-                  {/driveapp|akses.*ditolak/i.test(formError) && (
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {/driveapp|akses.*ditolak|drive_access_denied|berakhir|hubungkan google drive|drive api gagal|izin untuk memanggil/i.test(formError) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={connectingDrive || uploading}
+                        onClick={() => handleConnectDriveInModal('galeri')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0284C7] hover:bg-[#0369A1] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer disabled:opacity-60"
+                      >
+                        <UploadCloud className="w-3.5 h-3.5" />
+                        <span>
+                          {connectingDrive
+                            ? 'Menghubungkan...'
+                            : 'Hubungkan Google Drive & Lanjutkan Unggah'}
+                        </span>
+                      </button>
                       <button
                         type="button"
                         onClick={handleCopyGasCodeFromModal}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F172A] dark:bg-[#0284C7] text-white text-[11px] font-semibold cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[#0F172A] dark:text-slate-100 text-[11px] font-semibold whitespace-nowrap cursor-pointer"
                       >
                         {copiedCodeFromModal ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                         <span>{copiedCodeFromModal ? 'Code.gs Tersalin' : 'Salin Code.gs Terbaru'}</span>
@@ -1546,6 +1690,27 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
                 />
               </div>
 
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                <span>
+                  Jalur unggahan:{' '}
+                  <strong className={driveConnected ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-700 dark:text-slate-200'}>
+                    {driveConnected
+                      ? `Google Drive Langsung (${driveConnectedEmail || 'Aktif'})`
+                      : 'Google Apps Script (disarankan Hubungkan Google Drive)'}
+                  </strong>
+                </span>
+                {!driveConnected && (
+                  <button
+                    type="button"
+                    disabled={connectingDrive || uploading}
+                    onClick={() => handleConnectDriveInModal()}
+                    className="font-semibold text-[#0284C7] dark:text-sky-400 hover:underline whitespace-nowrap cursor-pointer disabled:opacity-60"
+                  >
+                    {connectingDrive ? 'Menghubungkan...' : 'Hubungkan Google Drive'}
+                  </button>
+                )}
+              </div>
+
               {uploading && (
                 <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900/50 space-y-1.5">
                   <div className="flex items-center justify-between text-xs font-medium text-[#0284C7] dark:text-sky-400">
@@ -1562,14 +1727,27 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
               )}
 
               {formError && (
-                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300 space-y-2 leading-relaxed">
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300 space-y-2.5 leading-relaxed">
                   <p className="font-medium">{formError}</p>
-                  {/driveapp|akses.*ditolak/i.test(formError) && (
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {/driveapp|akses.*ditolak|drive_access_denied|berakhir|hubungkan google drive|drive api gagal|izin untuk memanggil/i.test(formError) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={connectingDrive || uploading}
+                        onClick={() => handleConnectDriveInModal('publikasi')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0284C7] hover:bg-[#0369A1] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer disabled:opacity-60"
+                      >
+                        <UploadCloud className="w-3.5 h-3.5" />
+                        <span>
+                          {connectingDrive
+                            ? 'Menghubungkan...'
+                            : 'Hubungkan Google Drive & Lanjutkan Unggah'}
+                        </span>
+                      </button>
                       <button
                         type="button"
                         onClick={handleCopyGasCodeFromModal}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F172A] dark:bg-[#0284C7] text-white text-[11px] font-semibold cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[#0F172A] dark:text-slate-100 text-[11px] font-semibold whitespace-nowrap cursor-pointer"
                       >
                         {copiedCodeFromModal ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                         <span>{copiedCodeFromModal ? 'Code.gs Tersalin' : 'Salin Code.gs Terbaru'}</span>

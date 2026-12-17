@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  GoogleAuthProvider,
   User,
   createUserWithEmailAndPassword,
   getRedirectResult,
@@ -34,11 +35,17 @@ import {
   activeFirebaseConfig,
   auth,
   checkFirestoreHealth,
+  clearCachedDriveAccessToken,
   db,
   facebookProvider,
+  getCachedDriveAccessToken,
+  getCachedDriveAccountEmail,
   getSecondaryAuth,
   googleProvider,
   handleFirestoreError,
+  requestGoogleDriveAccessToken,
+  setCachedDriveAccessToken,
+  subscribeDriveTokenState,
 } from '../firebase';
 import {
   ActivityGallery,
@@ -73,6 +80,7 @@ import {
   deleteSpreadsheetStaffUser,
   fetchGasAuthStatus,
   fetchSpreadsheetStaffUsers,
+  getGasWebAppUrl,
   getStoredSpreadsheetMeta,
   loginViaSpreadsheet,
   logoutViaSpreadsheet,
@@ -82,6 +90,7 @@ import {
   syncAllToSpreadsheet,
   syncRecordToSpreadsheet,
   syncStaffSheetToSpreadsheet,
+  testGasDrivePermission,
   updateSpreadsheetStaffUser,
   uploadFileToDrive,
   upsertSpreadsheetStaffUser,
@@ -150,6 +159,10 @@ interface HumasContextValue {
   firebaseCounts: { mou: number; gallery: number; publications: number; inquiries: number };
   connectFirebaseWithGoogle: () => Promise<boolean>;
   syncSpreadsheetToFirebase: () => Promise<{ synced: number; skipped: number; message: string }>;
+  driveConnected: boolean;
+  driveConnectedEmail: string | null;
+  connectGoogleDrive: () => Promise<{ accessToken: string; email: string }>;
+  testGasDriveAccess: (customUrl?: string) => Promise<{ ok: boolean; message: string }>;
 
   // Admin Role Management Data
   staffAccounts: StaffAccount[];
@@ -157,7 +170,7 @@ interface HumasContextValue {
   roleInvites: RoleInvite[];
   roleRequests: RoleRequest[];
 
-  // Drive Upload Helper (forwards active Firebase or Spreadsheet auth)
+  // Drive Upload Helper (forwards active Firebase, Spreadsheet, or Google Drive OAuth)
   uploadAssetToDrive: (
     file: File,
     folder: DriveFileFolder,
@@ -267,6 +280,96 @@ function writeStoredSheetSession(token: string, user: SpreadsheetUserSession | n
   }
 }
 
+function normalizeMouRecords(items: unknown): MouPartner[] {
+  if (!Array.isArray(items)) return [];
+  return items
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((m, idx) => ({
+      id: String(m.id || `mou_${idx}`),
+      partnerName: String(m.partnerName || ''),
+      category: (m.category as MouPartner['category']) || 'DUDI / Perusahaan',
+      mouNumber: String(m.mouNumber || ''),
+      scope: String(m.scope || ''),
+      startDate: String(m.startDate || ''),
+      endDate: String(m.endDate || ''),
+      status: (m.status as MouPartner['status']) || 'Aktif',
+      logoDriveId: String(m.logoDriveId || ''),
+      logoUrl: String(m.logoUrl || ''),
+      pdfDriveId: String(m.pdfDriveId || ''),
+      pdfPreviewUrl: String(m.pdfPreviewUrl || ''),
+      createdAt: m.createdAt,
+      updatedAt: m.updatedAt,
+      createdBy: m.createdBy ? String(m.createdBy) : undefined,
+      isDemo: Boolean(m.isDemo),
+    }));
+}
+
+function normalizeGalleryRecords(items: unknown): ActivityGallery[] {
+  if (!Array.isArray(items)) return [];
+  return items
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((g, idx) => ({
+      id: String(g.id || `gal_${idx}`),
+      title: String(g.title || ''),
+      category: (g.category as ActivityGallery['category']) || 'Penandatanganan MoU',
+      eventDate: String(g.eventDate || ''),
+      location: String(g.location || ''),
+      description: String(g.description || ''),
+      images: Array.isArray(g.images)
+        ? g.images
+            .filter((img): img is Record<string, unknown> => Boolean(img && typeof img === 'object'))
+            .map((img) => ({
+              driveId: String(img.driveId || ''),
+              url: String(img.url || ''),
+            }))
+        : [],
+      createdAt: g.createdAt,
+      updatedAt: g.updatedAt,
+      createdBy: g.createdBy ? String(g.createdBy) : undefined,
+      isDemo: Boolean(g.isDemo),
+    }));
+}
+
+function normalizePublicationRecords(items: unknown): PublicationProof[] {
+  if (!Array.isArray(items)) return [];
+  return items
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((p, idx) => ({
+      id: String(p.id || `pub_${idx}`),
+      title: String(p.title || ''),
+      mediaName: String(p.mediaName || ''),
+      publishedDate: String(p.publishedDate || ''),
+      articleUrl: String(p.articleUrl || ''),
+      screenshotDriveId: String(p.screenshotDriveId || ''),
+      screenshotUrl: String(p.screenshotUrl || ''),
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt,
+      createdBy: p.createdBy ? String(p.createdBy) : undefined,
+      isDemo: Boolean(p.isDemo),
+    }));
+}
+
+function normalizeInquiryRecords(items: unknown): PartnershipInquiry[] {
+  if (!Array.isArray(items)) return [];
+  return items
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((q, idx) => ({
+      id: String(q.id || `inq_${idx}`),
+      organizationName: String(q.organizationName || ''),
+      picName: String(q.picName || ''),
+      email: String(q.email || ''),
+      phone: String(q.phone || ''),
+      collaborationType:
+        (q.collaborationType as PartnershipInquiry['collaborationType']) ||
+        'Prakerin / Magang Siswa',
+      message: String(q.message || ''),
+      status: (q.status as InquiryStatus) || 'Baru',
+      createdAt: q.createdAt,
+      updatedAt: q.updatedAt,
+      isDemo: Boolean(q.isDemo),
+    }));
+}
+
 export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // Theme
   const [isDark, setIsDark] = useState<boolean>(() => {
@@ -335,12 +438,40 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     spreadsheetUrl: getStoredSpreadsheetMeta()?.spreadsheetUrl || '',
   });
 
+  const [driveConnected, setDriveConnected] = useState<boolean>(() =>
+    Boolean(getCachedDriveAccessToken())
+  );
+  const [driveConnectedEmail, setDriveConnectedEmail] = useState<string | null>(() =>
+    getCachedDriveAccountEmail()
+  );
+
+  useEffect(() => {
+    const syncDriveState = () => {
+      setDriveConnected(Boolean(getCachedDriveAccessToken()));
+      setDriveConnectedEmail(getCachedDriveAccountEmail());
+    };
+    syncDriveState();
+    return subscribeDriveTokenState(syncDriveState);
+  }, []);
+
   const reportListenerError = useCallback(
     (error: unknown, operationType: OperationType, path: string | null) => {
       try {
         handleFirestoreError(error, operationType, path);
       } catch (wrapped) {
-        setListenerError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        const msg = wrapped instanceof Error ? wrapped.message : String(wrapped);
+        let readable = `Koneksi pembaruan otomatis (${path || 'Firestore'}) mengalami gangguan sementara.`;
+        try {
+          const parsed = JSON.parse(msg) as { error?: string; path?: string };
+          if (parsed?.error) {
+            readable = /permission|insufficient/i.test(parsed.error)
+              ? `Akses pembacaan koleksi "${parsed.path || path || 'Firestore'}" dibatasi untuk sesi saat ini.`
+              : `Sinkronisasi Firestore (${parsed.path || path || 'database'}): ${parsed.error}`;
+          }
+        } catch {
+          // keep readable default
+        }
+        setFirestoreIssue(readable);
       }
     },
     []
@@ -830,9 +961,9 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             })
           );
 
-          setSheetMou(snap.mouPartners);
-          setSheetGallery(snap.activityGallery);
-          setSheetPublications(snap.publicationProofs);
+          setSheetMou(normalizeMouRecords(snap.mouPartners));
+          setSheetGallery(normalizeGalleryRecords(snap.activityGallery));
+          setSheetPublications(normalizePublicationRecords(snap.publicationProofs));
           if (snap.spreadsheetUrl) {
             setSpreadsheetUrl(snap.spreadsheetUrl);
           }
@@ -868,7 +999,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 return snap.currentUser!;
               });
             }
-            setSheetInquiries(snap.partnershipInquiries);
+            setSheetInquiries(normalizeInquiryRecords(snap.partnershipInquiries));
             if ((snap.currentUser?.role || '') === 'admin') {
               try {
                 const users = await fetchSpreadsheetStaffUsers(token);
@@ -878,7 +1009,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               }
             }
           } else if (token) {
-            setSheetInquiries(snap.partnershipInquiries);
+            setSheetInquiries(normalizeInquiryRecords(snap.partnershipInquiries));
           }
 
           return true;
@@ -914,10 +1045,16 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         getDocs(query(collection(db, 'activity_gallery'), orderBy('eventDate', 'desc'), limit(50))),
         getDocs(query(collection(db, 'publication_proofs'), orderBy('publishedDate', 'desc'), limit(50))),
       ]);
-      setLiveMou(mouSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MouPartner, 'id'>) })));
-      setLiveGallery(galSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ActivityGallery, 'id'>) })));
+      setLiveMou(
+        normalizeMouRecords(mouSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) })))
+      );
+      setLiveGallery(
+        normalizeGalleryRecords(galSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) })))
+      );
       setLivePublications(
-        pubSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PublicationProof, 'id'>) }))
+        normalizePublicationRecords(
+          pubSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }))
+        )
       );
     } catch {
       // Fallback safely when offline or Firestore unavailable
@@ -940,7 +1077,9 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const unsubMou = onSnapshot(
       qMou,
       (snap) => {
-        setLiveMou(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MouPartner, 'id'>) })));
+        setLiveMou(
+          normalizeMouRecords(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) })))
+        );
         setLoadedFlags((prev) => ({ ...prev, mou: true }));
       },
       () => setLoadedFlags((prev) => ({ ...prev, mou: true }))
@@ -951,7 +1090,9 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       qGal,
       (snap) => {
         setLiveGallery(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ActivityGallery, 'id'>) }))
+          normalizeGalleryRecords(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }))
+          )
         );
         setLoadedFlags((prev) => ({ ...prev, gallery: true }));
       },
@@ -967,7 +1108,9 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       qPub,
       (snap) => {
         setLivePublications(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PublicationProof, 'id'>) }))
+          normalizePublicationRecords(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }))
+          )
         );
         setLoadedFlags((prev) => ({ ...prev, pubs: true }));
       },
@@ -997,7 +1140,9 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       qInq,
       (snap) => {
         setLiveInquiries(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PartnershipInquiry, 'id'>) }))
+          normalizeInquiryRecords(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }))
+          )
         );
       },
       (error) => {
@@ -1148,9 +1293,41 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       googleProvider.setCustomParameters({ prompt: 'select_account' });
     }
     const cred = await signInWithPopup(auth, googleProvider);
+    const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
+    if (oauthCred?.accessToken) {
+      setCachedDriveAccessToken(oauthCred.accessToken, cred.user.email);
+    }
     setFirebaseUser(cred.user);
     return resolveUserRole(cred.user);
   };
+
+  const connectGoogleDrive = useCallback(async (): Promise<{
+    accessToken: string;
+    email: string;
+  }> => {
+    try {
+      const hint = user?.email || PRIMARY_ADMIN_EMAIL;
+      return await requestGoogleDriveAccessToken(hint.includes('@') ? hint : undefined);
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (code === 'auth/unauthorized-domain' || /unauthorized-domain/i.test(rawMsg)) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'domain ini';
+        throw new Error(
+          `Domain "${host}" belum diizinkan pada Firebase Authorized Domains. Gunakan pratinjau AI Studio atau tambahkan "${host}" di Firebase Console -> Authentication -> Settings -> Authorized domains.`
+        );
+      }
+      if (code === 'auth/popup-blocked') {
+        throw new Error(
+          'Pop-up izin Google Drive diblokir browser. Izinkan pop-up pada browser lalu klik kembali.'
+        );
+      }
+      if (code === 'auth/popup-closed-by-user') {
+        throw new Error('Jendela izin Google Drive ditutup sebelum selesai.');
+      }
+      throw err;
+    }
+  }, [user?.email]);
 
   const connectFirebaseWithGoogle = async (): Promise<boolean> => {
     try {
@@ -1286,6 +1463,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const logout = async () => {
     resolveRoleInFlightRef.current = {};
     lastSheetLoginAtRef.current = 0;
+    clearCachedDriveAccessToken();
     writeStoredSheetSession('', null);
     if (sheetSessionTokenRef.current) {
       const tokenToRevoke = sheetSessionTokenRef.current;
@@ -1347,7 +1525,22 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       onProgress?: (percent: number, label: string) => void
     ): Promise<DriveUploadResult> => {
       const authCtx = await getGasAuthContext();
-      return uploadFileToDrive(file, folder, onProgress, authCtx);
+      return uploadFileToDrive(
+        file,
+        folder,
+        onProgress,
+        authCtx,
+        getCachedDriveAccessToken(),
+        clearCachedDriveAccessToken
+      );
+    },
+    [getGasAuthContext]
+  );
+
+  const testGasDriveAccess = useCallback(
+    async (customUrl?: string): Promise<{ ok: boolean; message: string }> => {
+      const authCtx = await getGasAuthContext();
+      return testGasDrivePermission((customUrl || '').trim() || getGasWebAppUrl(), authCtx);
     },
     [getGasAuthContext]
   );
@@ -1488,9 +1681,10 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (isFirebaseStaff && auth.currentUser) {
       try {
         await deleteDoc(doc(db, 'mou_partners', partner.id));
+        const driveTok = getCachedDriveAccessToken();
         await Promise.all([
-          deleteDriveFile(partner.pdfDriveId, authCtx),
-          deleteDriveFile(partner.logoDriveId, authCtx),
+          deleteDriveFile(partner.pdfDriveId, authCtx, driveTok),
+          deleteDriveFile(partner.logoDriveId, authCtx, driveTok),
         ]);
         setSheetMou((prev) => prev.filter((m) => m.id !== partner.id));
         syncRecordToSpreadsheet('mou_partners', 'delete', { id: partner.id }, authCtx).then(
@@ -1510,9 +1704,10 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       true
     );
     captureSheetMeta(meta);
+    const driveTok = getCachedDriveAccessToken();
     await Promise.all([
-      deleteDriveFile(partner.pdfDriveId, authCtx),
-      deleteDriveFile(partner.logoDriveId, authCtx),
+      deleteDriveFile(partner.pdfDriveId, authCtx, driveTok),
+      deleteDriveFile(partner.logoDriveId, authCtx, driveTok),
     ]);
     setSheetMou((prev) => prev.filter((m) => m.id !== partner.id));
   };
@@ -1597,7 +1792,8 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (isFirebaseStaff && auth.currentUser) {
       try {
         await deleteDoc(doc(db, 'activity_gallery', item.id));
-        await Promise.all(item.images.map((img) => deleteDriveFile(img.driveId, authCtx)));
+        const driveTok = getCachedDriveAccessToken();
+        await Promise.all(item.images.map((img) => deleteDriveFile(img.driveId, authCtx, driveTok)));
         setSheetGallery((prev) => prev.filter((g) => g.id !== item.id));
         syncRecordToSpreadsheet('activity_gallery', 'delete', { id: item.id }, authCtx).then(
           captureSheetMeta
@@ -1616,7 +1812,8 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       true
     );
     captureSheetMeta(meta);
-    await Promise.all(item.images.map((img) => deleteDriveFile(img.driveId, authCtx)));
+    const driveTok = getCachedDriveAccessToken();
+    await Promise.all(item.images.map((img) => deleteDriveFile(img.driveId, authCtx, driveTok)));
     setSheetGallery((prev) => prev.filter((g) => g.id !== item.id));
   };
 
@@ -1688,7 +1885,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (isFirebaseStaff && auth.currentUser) {
       try {
         await deleteDoc(doc(db, 'publication_proofs', item.id));
-        await deleteDriveFile(item.screenshotDriveId, authCtx);
+        await deleteDriveFile(item.screenshotDriveId, authCtx, getCachedDriveAccessToken());
         setSheetPublications((prev) => prev.filter((p) => p.id !== item.id));
         syncRecordToSpreadsheet('publication_proofs', 'delete', { id: item.id }, authCtx).then(
           captureSheetMeta
@@ -1707,7 +1904,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       true
     );
     captureSheetMeta(meta);
-    await deleteDriveFile(item.screenshotDriveId, authCtx);
+    await deleteDriveFile(item.screenshotDriveId, authCtx, getCachedDriveAccessToken());
     setSheetPublications((prev) => prev.filter((p) => p.id !== item.id));
   };
 
@@ -3174,7 +3371,7 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   if (listenerError) {
-    throw listenerError;
+    console.warn('Recoverable listener notice:', listenerError.message);
   }
 
   return (
@@ -3228,6 +3425,10 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         firebaseCounts,
         connectFirebaseWithGoogle,
         syncSpreadsheetToFirebase,
+        driveConnected,
+        driveConnectedEmail,
+        connectGoogleDrive,
+        testGasDriveAccess,
         staffAccounts,
         adminCredentials,
         roleInvites,
