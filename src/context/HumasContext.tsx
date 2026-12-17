@@ -17,6 +17,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -143,6 +144,12 @@ interface HumasContextValue {
   firestoreConnected: boolean;
   firestoreHealth: FirestoreHealthResult;
   firestoreIssue: string;
+  firebaseLinked: boolean;
+  firebaseSyncing: boolean;
+  lastFirebaseSyncAt: string;
+  firebaseCounts: { mou: number; gallery: number; publications: number; inquiries: number };
+  connectFirebaseWithGoogle: () => Promise<boolean>;
+  syncSpreadsheetToFirebase: () => Promise<{ synced: number; skipped: number; message: string }>;
 
   // Admin Role Management Data
   staffAccounts: StaffAccount[];
@@ -632,15 +639,34 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return unsubRole;
   }, [authReady, roleReady, firebaseUser]);
 
+  const currentFirebaseEmail = (
+    firebaseUser?.email ||
+    firebaseUser?.providerData?.find((p) => Boolean(p?.email))?.email ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  const isFirebaseStaff = Boolean(
+    firebaseUser &&
+      firebaseUser.emailVerified &&
+      !isAccountDisabled &&
+      (currentFirebaseEmail === PRIMARY_ADMIN_EMAIL ||
+        firebaseStaffRole === 'admin' ||
+        firebaseStaffRole === 'humas')
+  );
+
   // Unified auth derivation (Firebase or Spreadsheet)
-  const authSource: 'firebase' | 'spreadsheet' | null = firebaseUser
+  const authSource: 'firebase' | 'spreadsheet' | null = isFirebaseStaff
     ? 'firebase'
     : sheetUser && sheetSessionToken
       ? 'spreadsheet'
-      : null;
+      : firebaseUser
+        ? 'firebase'
+        : null;
 
   const user: PortalUser | null = useMemo(() => {
-    if (firebaseUser) return firebaseUser;
+    if (authSource === 'firebase' && firebaseUser) return firebaseUser;
     if (sheetUser && sheetSessionToken) {
       return {
         uid: sheetUser.uid,
@@ -651,15 +677,18 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         providerData: [{ providerId: 'spreadsheet', email: sheetUser.email }],
       };
     }
+    if (firebaseUser) return firebaseUser;
     return null;
-  }, [firebaseUser, sheetUser, sheetSessionToken]);
+  }, [authSource, firebaseUser, sheetUser, sheetSessionToken]);
 
   const staffRole: StaffRole | null =
     authSource === 'spreadsheet'
       ? sheetUser?.isActive
         ? sheetUser.role
         : null
-      : firebaseStaffRole;
+      : currentFirebaseEmail === PRIMARY_ADMIN_EMAIL && firebaseUser?.emailVerified
+        ? 'admin'
+        : firebaseStaffRole;
 
   const currentUserEmail = (
     user?.email ||
@@ -825,8 +854,39 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [refreshSpreadsheetData]
   );
 
-  // Public real-time Firestore listeners + initial Spreadsheet read (with automatic cold-start retry)
+  const [firebaseSyncing, setFirebaseSyncing] = useState(false);
+  const [lastFirebaseSyncAt, setLastFirebaseSyncAt] = useState('');
+
+  // Quota-efficient one-time public Firestore read (Spark Free Tier friendly: 0 idle onSnapshot listeners for public visitors)
+  const fetchPublicFirestoreData = useCallback(async () => {
+    try {
+      const [mouSnap, galSnap, pubSnap] = await Promise.all([
+        getDocs(query(collection(db, 'mou_partners'), orderBy('createdAt', 'desc'), limit(50))),
+        getDocs(query(collection(db, 'activity_gallery'), orderBy('eventDate', 'desc'), limit(50))),
+        getDocs(query(collection(db, 'publication_proofs'), orderBy('publishedDate', 'desc'), limit(50))),
+      ]);
+      setLiveMou(mouSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MouPartner, 'id'>) })));
+      setLiveGallery(galSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ActivityGallery, 'id'>) })));
+      setLivePublications(
+        pubSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PublicationProof, 'id'>) }))
+      );
+    } catch {
+      // Fallback safely when offline or Firestore unavailable
+    } finally {
+      setLoadedFlags({ mou: true, gallery: true, pubs: true });
+    }
+  }, []);
+
+  // Initial public load: bounded one-time Firestore getDocs + Spreadsheet snapshot
   useEffect(() => {
+    fetchPublicFirestoreData().catch(() => {});
+    refreshSpreadsheetData(undefined, true).catch(() => {});
+  }, [fetchPublicFirestoreData, refreshSpreadsheetData]);
+
+  // Live Firestore listeners ONLY for active verified staff in Firebase mode (minimizes Spark Free Tier reads)
+  useEffect(() => {
+    if (!authReady || !roleReady || !isFirebaseStaff) return;
+
     const qMou = query(collection(db, 'mou_partners'), orderBy('createdAt', 'desc'), limit(50));
     const unsubMou = onSnapshot(
       qMou,
@@ -865,15 +925,12 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       () => setLoadedFlags((prev) => ({ ...prev, pubs: true }))
     );
 
-    // Load public Spreadsheet snapshot with retry for reliable mobile/cold-start loading
-    refreshSpreadsheetData(undefined, true).catch(() => {});
-
     return () => {
       unsubMou();
       unsubGal();
       unsubPub();
     };
-  }, [refreshSpreadsheetData]);
+  }, [authReady, roleReady, isFirebaseStaff]);
 
   // Staff-only Firestore listener for partnership inquiries
   useEffect(() => {
@@ -1034,6 +1091,32 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return resolveUserRole(cred.user);
   };
 
+  const connectFirebaseWithGoogle = async (): Promise<boolean> => {
+    try {
+      const ok = await loginWithGoogle(user?.email || PRIMARY_ADMIN_EMAIL);
+      if (!ok) {
+        throw new Error(
+          'Akun Google berhasil masuk, tetapi email ini belum terdaftar sebagai Admin/Staf HUMAS di Firebase. Minta Admin Utama menambahkan email Anda di Tab Tambah & Kelola User.'
+        );
+      }
+      return true;
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (code === 'auth/unauthorized-domain' || /unauthorized-domain/i.test(rawMsg)) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'domain ini';
+        throw new Error(
+          `Domain "${host}" belum diizinkan pada proyek Firebase (${activeFirebaseConfig.projectId}). ` +
+            `Buka Firebase Console -> Authentication -> Settings -> Authorized domains lalu tambahkan "${host}", atau gunakan Pratinjau AI Studio untuk sinkronisasi Firebase.`
+        );
+      }
+      if (code === 'auth/popup-closed-by-user') {
+        throw new Error('Jendela login Google ditutup sebelum selesai.');
+      }
+      throw err;
+    }
+  };
+
   const loginWithFacebook = async (): Promise<boolean> => {
     const cred = await signInWithPopup(auth, facebookProvider);
     setFirebaseUser(cred.user);
@@ -1177,7 +1260,55 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [getGasAuthContext]
   );
 
-  // Content Mutations (Support both Spreadsheet & Firebase modes)
+  // Helper: safe upsert into Firestore honoring createdAt/createdBy immutability rules
+  const upsertFirestoreDoc = async (
+    collectionName: 'mou_partners' | 'activity_gallery' | 'publication_proofs' | 'partnership_inquiries',
+    docId: string | undefined,
+    payload: Record<string, unknown>,
+    withCreatedBy = true
+  ): Promise<string> => {
+    if (!auth.currentUser) {
+      throw new Error('Firebase Auth belum terhubung.');
+    }
+    if (docId && !docId.startsWith('demo-')) {
+      const ref = doc(db, collectionName, docId);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        await updateDoc(ref, {
+          ...payload,
+          updatedAt: serverTimestamp(),
+        });
+        return docId;
+      }
+      await setDoc(ref, {
+        ...payload,
+        ...(withCreatedBy ? { createdBy: auth.currentUser.uid } : {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return docId;
+    }
+    const ref = await addDoc(collection(db, collectionName), {
+      ...payload,
+      ...(withCreatedBy ? { createdBy: auth.currentUser.uid } : {}),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return ref.id;
+  };
+
+  const sanitizeOptionalHttpUrl = (raw: string): string => {
+    const trimmed = (raw || '').trim().slice(0, 500);
+    if (!trimmed) return '';
+    return /^https?:\/\/.+/i.test(trimmed) ? trimmed : '';
+  };
+
+  const sanitizeRequiredHttpUrl = (raw: string, fallback = 'https://example.com'): string => {
+    const trimmed = (raw || '').trim().slice(0, 500);
+    return /^https?:\/\/.+/i.test(trimmed) ? trimmed : fallback;
+  };
+
+  // Content Mutations (Dual-Write Firebase Firestore + Google Spreadsheet when Firebase Staff is connected)
   const saveMouPartner = async (
     data: Omit<MouPartner, 'id' | 'createdAt' | 'updatedAt' | 'createdBy'>,
     existingId?: string
@@ -1194,73 +1325,64 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       endDate: data.endDate,
       status: data.status,
       logoDriveId: data.logoDriveId.slice(0, 128),
-      logoUrl: data.logoUrl.slice(0, 500),
+      logoUrl: sanitizeOptionalHttpUrl(data.logoUrl),
       pdfDriveId: data.pdfDriveId.slice(0, 128),
-      pdfPreviewUrl: data.pdfPreviewUrl.slice(0, 500),
+      pdfPreviewUrl: sanitizeOptionalHttpUrl(data.pdfPreviewUrl),
     };
 
     const authCtx = await getGasAuthContext();
 
-    if (authSource === 'spreadsheet') {
-      const savedId =
-        existingId && !existingId.startsWith('demo-') ? existingId : `mou_${Date.now()}`;
+    if (isFirebaseStaff && auth.currentUser) {
+      let savedId = existingId && !existingId.startsWith('demo-') ? existingId : undefined;
+      try {
+        savedId = await upsertFirestoreDoc('mou_partners', savedId, cleanPayload, true);
+      } catch (error) {
+        handleFirestoreError(
+          error,
+          existingId ? OperationType.UPDATE : OperationType.CREATE,
+          'mou_partners'
+        );
+      }
       const record: MouPartner = {
-        id: savedId,
+        id: savedId!,
         ...cleanPayload,
         createdAt: new Date().toISOString().slice(0, 10),
-        createdBy: user?.uid || 'spreadsheet',
+        createdBy: auth.currentUser.uid,
       };
-      const meta = await syncRecordToSpreadsheet(
-        'mou_partners',
-        'upsert',
-        { record: record as unknown as Record<string, unknown> },
-        authCtx,
-        true
-      );
-      captureSheetMeta(meta);
       setSheetMou((prev) => {
         const exists = prev.some((m) => m.id === savedId);
         return exists ? prev.map((m) => (m.id === savedId ? record : m)) : [record, ...prev];
       });
-      setSheetDataLoaded(true);
+      syncRecordToSpreadsheet(
+        'mou_partners',
+        'upsert',
+        { record: record as unknown as Record<string, unknown> },
+        authCtx
+      ).then(captureSheetMeta);
       return;
     }
 
-    if (!auth.currentUser) {
-      throw new Error('Silakan login terlebih dahulu.');
-    }
-
-    try {
-      let savedId = existingId;
-      if (existingId && !existingId.startsWith('demo-')) {
-        await updateDoc(doc(db, 'mou_partners', existingId), {
-          ...cleanPayload,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        const ref = await addDoc(collection(db, 'mou_partners'), {
-          ...cleanPayload,
-          createdBy: auth.currentUser.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        savedId = ref.id;
-      }
-      if (savedId) {
-        syncRecordToSpreadsheet(
-          'mou_partners',
-          'upsert',
-          { record: { id: savedId, ...cleanPayload } },
-          authCtx
-        ).then(captureSheetMeta);
-      }
-    } catch (error) {
-      handleFirestoreError(
-        error,
-        existingId ? OperationType.UPDATE : OperationType.CREATE,
-        'mou_partners'
-      );
-    }
+    const savedId =
+      existingId && !existingId.startsWith('demo-') ? existingId : `mou_${Date.now()}`;
+    const record: MouPartner = {
+      id: savedId,
+      ...cleanPayload,
+      createdAt: new Date().toISOString().slice(0, 10),
+      createdBy: user?.uid || 'spreadsheet',
+    };
+    const meta = await syncRecordToSpreadsheet(
+      'mou_partners',
+      'upsert',
+      { record: record as unknown as Record<string, unknown> },
+      authCtx,
+      true
+    );
+    captureSheetMeta(meta);
+    setSheetMou((prev) => {
+      const exists = prev.some((m) => m.id === savedId);
+      return exists ? prev.map((m) => (m.id === savedId ? record : m)) : [record, ...prev];
+    });
+    setSheetDataLoaded(true);
   };
 
   const removeMouPartner = async (partner: MouPartner) => {
@@ -1271,35 +1393,36 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     const authCtx = await getGasAuthContext();
 
-    if (authSource === 'spreadsheet') {
-      const meta = await syncRecordToSpreadsheet(
-        'mou_partners',
-        'delete',
-        { id: partner.id },
-        authCtx,
-        true
-      );
-      captureSheetMeta(meta);
-      await Promise.all([
-        deleteDriveFile(partner.pdfDriveId, authCtx),
-        deleteDriveFile(partner.logoDriveId, authCtx),
-      ]);
-      setSheetMou((prev) => prev.filter((m) => m.id !== partner.id));
+    if (isFirebaseStaff && auth.currentUser) {
+      try {
+        await deleteDoc(doc(db, 'mou_partners', partner.id));
+        await Promise.all([
+          deleteDriveFile(partner.pdfDriveId, authCtx),
+          deleteDriveFile(partner.logoDriveId, authCtx),
+        ]);
+        setSheetMou((prev) => prev.filter((m) => m.id !== partner.id));
+        syncRecordToSpreadsheet('mou_partners', 'delete', { id: partner.id }, authCtx).then(
+          captureSheetMeta
+        );
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, `mou_partners/${partner.id}`);
+      }
       return;
     }
 
-    try {
-      await deleteDoc(doc(db, 'mou_partners', partner.id));
-      await Promise.all([
-        deleteDriveFile(partner.pdfDriveId, authCtx),
-        deleteDriveFile(partner.logoDriveId, authCtx),
-      ]);
-      syncRecordToSpreadsheet('mou_partners', 'delete', { id: partner.id }, authCtx).then(
-        captureSheetMeta
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `mou_partners/${partner.id}`);
-    }
+    const meta = await syncRecordToSpreadsheet(
+      'mou_partners',
+      'delete',
+      { id: partner.id },
+      authCtx,
+      true
+    );
+    captureSheetMeta(meta);
+    await Promise.all([
+      deleteDriveFile(partner.pdfDriveId, authCtx),
+      deleteDriveFile(partner.logoDriveId, authCtx),
+    ]);
+    setSheetMou((prev) => prev.filter((m) => m.id !== partner.id));
   };
 
   const addActivityGallery = async (
@@ -1308,56 +1431,67 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!isAuthorizedStaff) {
       throw new Error('Hanya Admin atau Staf HUMAS aktif yang dapat mengunggah dokumentasi.');
     }
+    const safeImages = data.images
+      .slice(0, 10)
+      .map((img) => ({
+        driveId: (img.driveId || '').slice(0, 128),
+        url: sanitizeRequiredHttpUrl(img.url),
+      }))
+      .filter((img) => /^https?:\/\/.+/i.test(img.url));
+
+    if (safeImages.length === 0) {
+      throw new Error('Minimal 1 URL gambar yang valid (https://...) diperlukan untuk galeri.');
+    }
+
     const cleanPayload = {
       title: data.title.trim().slice(0, 160),
       category: data.category,
       eventDate: data.eventDate,
       location: data.location.trim().slice(0, 120),
       description: data.description.trim().slice(0, 1000),
-      images: data.images.slice(0, 10),
+      images: safeImages,
     };
     const authCtx = await getGasAuthContext();
 
-    if (authSource === 'spreadsheet') {
-      const savedId = `gal_${Date.now()}`;
-      const record: ActivityGallery = {
-        id: savedId,
-        ...cleanPayload,
-        createdAt: new Date().toISOString().slice(0, 10),
-        createdBy: user?.uid || 'spreadsheet',
-      };
-      const meta = await syncRecordToSpreadsheet(
-        'activity_gallery',
-        'upsert',
-        { record: record as unknown as Record<string, unknown> },
-        authCtx,
-        true
-      );
-      captureSheetMeta(meta);
-      setSheetGallery((prev) => [record, ...prev]);
-      setSheetDataLoaded(true);
+    if (isFirebaseStaff && auth.currentUser) {
+      try {
+        const savedId = await upsertFirestoreDoc('activity_gallery', undefined, cleanPayload, true);
+        const record: ActivityGallery = {
+          id: savedId,
+          ...cleanPayload,
+          createdAt: new Date().toISOString().slice(0, 10),
+          createdBy: auth.currentUser.uid,
+        };
+        setSheetGallery((prev) => [record, ...prev]);
+        syncRecordToSpreadsheet(
+          'activity_gallery',
+          'upsert',
+          { record: record as unknown as Record<string, unknown> },
+          authCtx
+        ).then(captureSheetMeta);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, 'activity_gallery');
+      }
       return;
     }
 
-    if (!auth.currentUser) {
-      throw new Error('Silakan login terlebih dahulu.');
-    }
-    try {
-      const ref = await addDoc(collection(db, 'activity_gallery'), {
-        ...cleanPayload,
-        createdBy: auth.currentUser.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      syncRecordToSpreadsheet(
-        'activity_gallery',
-        'upsert',
-        { record: { id: ref.id, ...cleanPayload } },
-        authCtx
-      ).then(captureSheetMeta);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'activity_gallery');
-    }
+    const savedId = `gal_${Date.now()}`;
+    const record: ActivityGallery = {
+      id: savedId,
+      ...cleanPayload,
+      createdAt: new Date().toISOString().slice(0, 10),
+      createdBy: user?.uid || 'spreadsheet',
+    };
+    const meta = await syncRecordToSpreadsheet(
+      'activity_gallery',
+      'upsert',
+      { record: record as unknown as Record<string, unknown> },
+      authCtx,
+      true
+    );
+    captureSheetMeta(meta);
+    setSheetGallery((prev) => [record, ...prev]);
+    setSheetDataLoaded(true);
   };
 
   const removeActivityGallery = async (item: ActivityGallery) => {
@@ -1368,29 +1502,30 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     const authCtx = await getGasAuthContext();
 
-    if (authSource === 'spreadsheet') {
-      const meta = await syncRecordToSpreadsheet(
-        'activity_gallery',
-        'delete',
-        { id: item.id },
-        authCtx,
-        true
-      );
-      captureSheetMeta(meta);
-      await Promise.all(item.images.map((img) => deleteDriveFile(img.driveId, authCtx)));
-      setSheetGallery((prev) => prev.filter((g) => g.id !== item.id));
+    if (isFirebaseStaff && auth.currentUser) {
+      try {
+        await deleteDoc(doc(db, 'activity_gallery', item.id));
+        await Promise.all(item.images.map((img) => deleteDriveFile(img.driveId, authCtx)));
+        setSheetGallery((prev) => prev.filter((g) => g.id !== item.id));
+        syncRecordToSpreadsheet('activity_gallery', 'delete', { id: item.id }, authCtx).then(
+          captureSheetMeta
+        );
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, `activity_gallery/${item.id}`);
+      }
       return;
     }
 
-    try {
-      await deleteDoc(doc(db, 'activity_gallery', item.id));
-      await Promise.all(item.images.map((img) => deleteDriveFile(img.driveId, authCtx)));
-      syncRecordToSpreadsheet('activity_gallery', 'delete', { id: item.id }, authCtx).then(
-        captureSheetMeta
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `activity_gallery/${item.id}`);
-    }
+    const meta = await syncRecordToSpreadsheet(
+      'activity_gallery',
+      'delete',
+      { id: item.id },
+      authCtx,
+      true
+    );
+    captureSheetMeta(meta);
+    await Promise.all(item.images.map((img) => deleteDriveFile(img.driveId, authCtx)));
+    setSheetGallery((prev) => prev.filter((g) => g.id !== item.id));
   };
 
   const addPublicationProof = async (
@@ -1403,52 +1538,51 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       title: data.title.trim().slice(0, 180),
       mediaName: data.mediaName.trim().slice(0, 100),
       publishedDate: data.publishedDate,
-      articleUrl: data.articleUrl.trim().slice(0, 500),
+      articleUrl: sanitizeRequiredHttpUrl(data.articleUrl),
       screenshotDriveId: data.screenshotDriveId.slice(0, 128),
-      screenshotUrl: data.screenshotUrl.slice(0, 500),
+      screenshotUrl: sanitizeOptionalHttpUrl(data.screenshotUrl),
     };
     const authCtx = await getGasAuthContext();
 
-    if (authSource === 'spreadsheet') {
-      const savedId = `pub_${Date.now()}`;
-      const record: PublicationProof = {
-        id: savedId,
-        ...cleanPayload,
-        createdAt: new Date().toISOString().slice(0, 10),
-        createdBy: user?.uid || 'spreadsheet',
-      };
-      const meta = await syncRecordToSpreadsheet(
-        'publication_proofs',
-        'upsert',
-        { record: record as unknown as Record<string, unknown> },
-        authCtx,
-        true
-      );
-      captureSheetMeta(meta);
-      setSheetPublications((prev) => [record, ...prev]);
-      setSheetDataLoaded(true);
+    if (isFirebaseStaff && auth.currentUser) {
+      try {
+        const savedId = await upsertFirestoreDoc('publication_proofs', undefined, cleanPayload, true);
+        const record: PublicationProof = {
+          id: savedId,
+          ...cleanPayload,
+          createdAt: new Date().toISOString().slice(0, 10),
+          createdBy: auth.currentUser.uid,
+        };
+        setSheetPublications((prev) => [record, ...prev]);
+        syncRecordToSpreadsheet(
+          'publication_proofs',
+          'upsert',
+          { record: record as unknown as Record<string, unknown> },
+          authCtx
+        ).then(captureSheetMeta);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, 'publication_proofs');
+      }
       return;
     }
 
-    if (!auth.currentUser) {
-      throw new Error('Silakan login terlebih dahulu.');
-    }
-    try {
-      const ref = await addDoc(collection(db, 'publication_proofs'), {
-        ...cleanPayload,
-        createdBy: auth.currentUser.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      syncRecordToSpreadsheet(
-        'publication_proofs',
-        'upsert',
-        { record: { id: ref.id, ...cleanPayload } },
-        authCtx
-      ).then(captureSheetMeta);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'publication_proofs');
-    }
+    const savedId = `pub_${Date.now()}`;
+    const record: PublicationProof = {
+      id: savedId,
+      ...cleanPayload,
+      createdAt: new Date().toISOString().slice(0, 10),
+      createdBy: user?.uid || 'spreadsheet',
+    };
+    const meta = await syncRecordToSpreadsheet(
+      'publication_proofs',
+      'upsert',
+      { record: record as unknown as Record<string, unknown> },
+      authCtx,
+      true
+    );
+    captureSheetMeta(meta);
+    setSheetPublications((prev) => [record, ...prev]);
+    setSheetDataLoaded(true);
   };
 
   const removePublicationProof = async (item: PublicationProof) => {
@@ -1459,29 +1593,30 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     const authCtx = await getGasAuthContext();
 
-    if (authSource === 'spreadsheet') {
-      const meta = await syncRecordToSpreadsheet(
-        'publication_proofs',
-        'delete',
-        { id: item.id },
-        authCtx,
-        true
-      );
-      captureSheetMeta(meta);
-      await deleteDriveFile(item.screenshotDriveId, authCtx);
-      setSheetPublications((prev) => prev.filter((p) => p.id !== item.id));
+    if (isFirebaseStaff && auth.currentUser) {
+      try {
+        await deleteDoc(doc(db, 'publication_proofs', item.id));
+        await deleteDriveFile(item.screenshotDriveId, authCtx);
+        setSheetPublications((prev) => prev.filter((p) => p.id !== item.id));
+        syncRecordToSpreadsheet('publication_proofs', 'delete', { id: item.id }, authCtx).then(
+          captureSheetMeta
+        );
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, `publication_proofs/${item.id}`);
+      }
       return;
     }
 
-    try {
-      await deleteDoc(doc(db, 'publication_proofs', item.id));
-      await deleteDriveFile(item.screenshotDriveId, authCtx);
-      syncRecordToSpreadsheet('publication_proofs', 'delete', { id: item.id }, authCtx).then(
-        captureSheetMeta
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `publication_proofs/${item.id}`);
-    }
+    const meta = await syncRecordToSpreadsheet(
+      'publication_proofs',
+      'delete',
+      { id: item.id },
+      authCtx,
+      true
+    );
+    captureSheetMeta(meta);
+    await deleteDriveFile(item.screenshotDriveId, authCtx);
+    setSheetPublications((prev) => prev.filter((p) => p.id !== item.id));
   };
 
   const submitPartnershipInquiry = async (
@@ -1535,39 +1670,57 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (id.startsWith('demo-')) return;
     const authCtx = await getGasAuthContext();
 
-    if (authSource === 'spreadsheet') {
-      const existingInq = sheetInquiries.find((q) => q.id === id);
-      if (!existingInq) return;
-      const updated: PartnershipInquiry = { ...existingInq, status };
-      const meta = await syncRecordToSpreadsheet(
-        'partnership_inquiries',
-        'upsert',
-        { record: updated as unknown as Record<string, unknown> },
-        authCtx,
-        true
-      );
-      captureSheetMeta(meta);
-      setSheetInquiries((prev) => prev.map((q) => (q.id === id ? updated : q)));
+    if (isFirebaseStaff && auth.currentUser) {
+      try {
+        const inqRef = doc(db, 'partnership_inquiries', id);
+        const snap = await getDoc(inqRef);
+        const existingInq =
+          liveInquiries.find((q) => q.id === id) || sheetInquiries.find((q) => q.id === id);
+        if (snap.exists()) {
+          await updateDoc(inqRef, {
+            status,
+            updatedAt: serverTimestamp(),
+          });
+        } else if (existingInq) {
+          await setDoc(inqRef, {
+            organizationName: existingInq.organizationName.trim().slice(0, 150),
+            picName: existingInq.picName.trim().slice(0, 120),
+            email: existingInq.email.trim().slice(0, 150),
+            phone: existingInq.phone.trim().slice(0, 30),
+            collaborationType: existingInq.collaborationType,
+            message: existingInq.message.trim().slice(0, 2000),
+            status,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        setSheetInquiries((prev) => prev.map((q) => (q.id === id ? { ...q, status } : q)));
+        if (existingInq) {
+          syncRecordToSpreadsheet(
+            'partnership_inquiries',
+            'upsert',
+            { record: { ...existingInq, status } },
+            authCtx
+          ).then(captureSheetMeta);
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `partnership_inquiries/${id}`);
+      }
       return;
     }
 
-    try {
-      await updateDoc(doc(db, 'partnership_inquiries', id), {
-        status,
-        updatedAt: serverTimestamp(),
-      });
-      const existingInq = liveInquiries.find((q) => q.id === id);
-      if (existingInq) {
-        syncRecordToSpreadsheet(
-          'partnership_inquiries',
-          'upsert',
-          { record: { ...existingInq, status } },
-          authCtx
-        ).then(captureSheetMeta);
-      }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `partnership_inquiries/${id}`);
-    }
+    const existingInq = sheetInquiries.find((q) => q.id === id);
+    if (!existingInq) return;
+    const updated: PartnershipInquiry = { ...existingInq, status };
+    const meta = await syncRecordToSpreadsheet(
+      'partnership_inquiries',
+      'upsert',
+      { record: updated as unknown as Record<string, unknown> },
+      authCtx,
+      true
+    );
+    captureSheetMeta(meta);
+    setSheetInquiries((prev) => prev.map((q) => (q.id === id ? updated : q)));
   };
 
   const removeInquiry = async (id: string) => {
@@ -1578,27 +1731,28 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     const authCtx = await getGasAuthContext();
 
-    if (authSource === 'spreadsheet') {
-      const meta = await syncRecordToSpreadsheet(
-        'partnership_inquiries',
-        'delete',
-        { id },
-        authCtx,
-        true
-      );
-      captureSheetMeta(meta);
-      setSheetInquiries((prev) => prev.filter((q) => q.id !== id));
+    if (isFirebaseStaff && auth.currentUser) {
+      try {
+        await deleteDoc(doc(db, 'partnership_inquiries', id));
+        setSheetInquiries((prev) => prev.filter((q) => q.id !== id));
+        syncRecordToSpreadsheet('partnership_inquiries', 'delete', { id }, authCtx).then(
+          captureSheetMeta
+        );
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, `partnership_inquiries/${id}`);
+      }
       return;
     }
 
-    try {
-      await deleteDoc(doc(db, 'partnership_inquiries', id));
-      syncRecordToSpreadsheet('partnership_inquiries', 'delete', { id }, authCtx).then(
-        captureSheetMeta
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `partnership_inquiries/${id}`);
-    }
+    const meta = await syncRecordToSpreadsheet(
+      'partnership_inquiries',
+      'delete',
+      { id },
+      authCtx,
+      true
+    );
+    captureSheetMeta(meta);
+    setSheetInquiries((prev) => prev.filter((q) => q.id !== id));
   };
 
   const buildMergedStaffRows = useCallback(
@@ -2496,18 +2650,313 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return count;
   };
 
+  // Idempotent, Spark Free Tier-safe sync from Spreadsheet to Cloud Firestore (skips identical records)
+  const syncSpreadsheetToFirebase = async (): Promise<{
+    synced: number;
+    skipped: number;
+    message: string;
+  }> => {
+    if (!auth.currentUser || !isFirebaseStaff) {
+      throw new Error(
+        'Hubungkan akun Google Firebase Sekolah terlebih dahulu sebelum menyinkronkan data ke Cloud Firestore.'
+      );
+    }
+    setFirebaseSyncing(true);
+    try {
+      const uid = auth.currentUser.uid;
+      const normalizeDate = (raw: string): string => {
+        const clean = String(raw || '').trim().slice(0, 10);
+        return /^\d{4}-\d{2}-\d{2}$/.test(clean) ? clean : new Date().toISOString().slice(0, 10);
+      };
+      const sanitizeDocId = (raw: string, prefix: string, idx: number): string => {
+        const cleaned = String(raw || '')
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 120);
+        return cleaned || `${prefix}_${Date.now()}_${idx}`;
+      };
+
+      const [mouSnap, galSnap, pubSnap, inqSnap] = await Promise.all([
+        getDocs(query(collection(db, 'mou_partners'), limit(100))),
+        getDocs(query(collection(db, 'activity_gallery'), limit(100))),
+        getDocs(query(collection(db, 'publication_proofs'), limit(100))),
+        getDocs(query(collection(db, 'partnership_inquiries'), limit(100))),
+      ]);
+
+      const existingMouMap = new Map(mouSnap.docs.map((d) => [d.id, d.data()]));
+      const existingGalMap = new Map(galSnap.docs.map((d) => [d.id, d.data()]));
+      const existingPubMap = new Map(pubSnap.docs.map((d) => [d.id, d.data()]));
+      const existingInqMap = new Map(inqSnap.docs.map((d) => [d.id, d.data()]));
+
+      type BatchOp =
+        | { kind: 'set'; ref: ReturnType<typeof doc>; data: Record<string, unknown> }
+        | { kind: 'update'; ref: ReturnType<typeof doc>; data: Record<string, unknown> };
+      const ops: BatchOp[] = [];
+      let skipped = 0;
+
+      const sourceMou = (sheetMou.length > 0 ? sheetMou : mouList).filter((m) => !m.isDemo);
+      sourceMou.forEach((m, idx) => {
+        const partnerName = m.partnerName.trim().slice(0, 150);
+        const mouNumber = m.mouNumber.trim().slice(0, 80);
+        const scope = m.scope.trim().slice(0, 600);
+        if (partnerName.length < 2 || mouNumber.length < 2 || scope.length < 5) {
+          skipped++;
+          return;
+        }
+        const docId = sanitizeDocId(m.id, 'mou', idx);
+        const payload = {
+          partnerName,
+          category: m.category,
+          mouNumber,
+          scope,
+          startDate: normalizeDate(m.startDate),
+          endDate: normalizeDate(m.endDate),
+          status: m.status,
+          logoDriveId: (m.logoDriveId || '').slice(0, 128),
+          logoUrl: sanitizeOptionalHttpUrl(m.logoUrl),
+          pdfDriveId: (m.pdfDriveId || '').slice(0, 128),
+          pdfPreviewUrl: sanitizeOptionalHttpUrl(m.pdfPreviewUrl),
+        };
+        const existing = existingMouMap.get(docId);
+        if (existing) {
+          const same =
+            existing.partnerName === payload.partnerName &&
+            existing.mouNumber === payload.mouNumber &&
+            existing.scope === payload.scope &&
+            existing.startDate === payload.startDate &&
+            existing.endDate === payload.endDate &&
+            existing.status === payload.status &&
+            existing.logoUrl === payload.logoUrl &&
+            existing.pdfPreviewUrl === payload.pdfPreviewUrl;
+          if (same) {
+            skipped++;
+            return;
+          }
+          ops.push({
+            kind: 'update',
+            ref: doc(db, 'mou_partners', docId),
+            data: { ...payload, updatedAt: serverTimestamp() },
+          });
+        } else {
+          ops.push({
+            kind: 'set',
+            ref: doc(db, 'mou_partners', docId),
+            data: {
+              ...payload,
+              createdBy: uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
+          });
+        }
+      });
+
+      const sourceGal = (sheetGallery.length > 0 ? sheetGallery : galleryList).filter((g) => !g.isDemo);
+      sourceGal.forEach((g, idx) => {
+        const title = g.title.trim().slice(0, 160);
+        const location = g.location.trim().slice(0, 120);
+        const description = g.description.trim().slice(0, 1000);
+        const safeImages = (g.images || [])
+          .slice(0, 10)
+          .map((img) => ({
+            driveId: (img.driveId || '').slice(0, 128),
+            url: (img.url || '').trim().slice(0, 500),
+          }))
+          .filter((img) => /^https?:\/\/.+/i.test(img.url));
+        if (title.length < 3 || location.length < 2 || description.length < 5 || safeImages.length === 0) {
+          skipped++;
+          return;
+        }
+        const docId = sanitizeDocId(g.id, 'gal', idx);
+        const payload = {
+          title,
+          category: g.category,
+          eventDate: normalizeDate(g.eventDate),
+          location,
+          description,
+          images: safeImages,
+        };
+        const existing = existingGalMap.get(docId);
+        if (existing) {
+          const same =
+            existing.title === payload.title &&
+            existing.eventDate === payload.eventDate &&
+            existing.location === payload.location &&
+            existing.description === payload.description &&
+            JSON.stringify(existing.images || []) === JSON.stringify(payload.images);
+          if (same) {
+            skipped++;
+            return;
+          }
+          ops.push({
+            kind: 'update',
+            ref: doc(db, 'activity_gallery', docId),
+            data: { ...payload, updatedAt: serverTimestamp() },
+          });
+        } else {
+          ops.push({
+            kind: 'set',
+            ref: doc(db, 'activity_gallery', docId),
+            data: {
+              ...payload,
+              createdBy: uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
+          });
+        }
+      });
+
+      const sourcePub = (sheetPublications.length > 0 ? sheetPublications : publicationList).filter(
+        (p) => !p.isDemo
+      );
+      sourcePub.forEach((p, idx) => {
+        const title = p.title.trim().slice(0, 180);
+        const mediaName = p.mediaName.trim().slice(0, 100);
+        const articleUrl = (p.articleUrl || '').trim().slice(0, 500);
+        if (title.length < 3 || mediaName.length < 2 || !/^https?:\/\/.+/i.test(articleUrl)) {
+          skipped++;
+          return;
+        }
+        const docId = sanitizeDocId(p.id, 'pub', idx);
+        const payload = {
+          title,
+          mediaName,
+          publishedDate: normalizeDate(p.publishedDate),
+          articleUrl,
+          screenshotDriveId: (p.screenshotDriveId || '').slice(0, 128),
+          screenshotUrl: sanitizeOptionalHttpUrl(p.screenshotUrl),
+        };
+        const existing = existingPubMap.get(docId);
+        if (existing) {
+          const same =
+            existing.title === payload.title &&
+            existing.mediaName === payload.mediaName &&
+            existing.publishedDate === payload.publishedDate &&
+            existing.articleUrl === payload.articleUrl &&
+            existing.screenshotUrl === payload.screenshotUrl;
+          if (same) {
+            skipped++;
+            return;
+          }
+          ops.push({
+            kind: 'update',
+            ref: doc(db, 'publication_proofs', docId),
+            data: { ...payload, updatedAt: serverTimestamp() },
+          });
+        } else {
+          ops.push({
+            kind: 'set',
+            ref: doc(db, 'publication_proofs', docId),
+            data: {
+              ...payload,
+              createdBy: uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
+          });
+        }
+      });
+
+      const sourceInq = (sheetInquiries.length > 0 ? sheetInquiries : inquiryList).filter(
+        (q) => !q.isDemo
+      );
+      sourceInq.forEach((q, idx) => {
+        const organizationName = q.organizationName.trim().slice(0, 150);
+        const picName = q.picName.trim().slice(0, 120);
+        const email = q.email.trim().slice(0, 150);
+        const phone = q.phone.trim().slice(0, 30);
+        const message = q.message.trim().slice(0, 2000);
+        if (
+          organizationName.length < 2 ||
+          picName.length < 2 ||
+          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+          phone.length < 6 ||
+          message.length < 10
+        ) {
+          skipped++;
+          return;
+        }
+        const docId = sanitizeDocId(q.id, 'inq', idx);
+        const existing = existingInqMap.get(docId);
+        if (existing) {
+          if (existing.status === q.status) {
+            skipped++;
+            return;
+          }
+          ops.push({
+            kind: 'update',
+            ref: doc(db, 'partnership_inquiries', docId),
+            data: { status: q.status, updatedAt: serverTimestamp() },
+          });
+        } else {
+          ops.push({
+            kind: 'set',
+            ref: doc(db, 'partnership_inquiries', docId),
+            data: {
+              organizationName,
+              picName,
+              email,
+              phone,
+              collaborationType: q.collaborationType,
+              message,
+              status: 'Baru',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
+          });
+        }
+      });
+
+      for (let i = 0; i < ops.length; i += 400) {
+        const chunk = ops.slice(i, i + 400);
+        const batch = writeBatch(db);
+        chunk.forEach((op) => {
+          if (op.kind === 'set') {
+            batch.set(op.ref, op.data);
+          } else {
+            batch.update(op.ref, op.data);
+          }
+        });
+        await batch.commit();
+      }
+
+      await fetchPublicFirestoreData();
+      setLastFirebaseSyncAt(
+        new Date().toLocaleTimeString('id-ID', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        })
+      );
+
+      return {
+        synced: ops.length,
+        skipped,
+        message:
+          ops.length > 0
+            ? `${ops.length} data berhasil disinkronkan ke Firebase Firestore (hemat kuota Free Tier: ${skipped} data identik dilewati).`
+            : `Seluruh data (${skipped} entri) sudah sinkron identik di Firebase Firestore — 0 operasi tulis tambahan digunakan.`,
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'sync_spreadsheet_to_firebase');
+      throw error;
+    } finally {
+      setFirebaseSyncing(false);
+    }
+  };
+
   // Resolved list precedence:
-  // - In Spreadsheet auth mode -> once Spreadsheet loaded, use strictly Spreadsheet data so deletes/edits stay exact across devices.
-  // - In Public mode (!firebaseUser) -> prefer Spreadsheet data whenever Spreadsheet bridge is active or has records, so all devices/users see the exact same data.
-  // - In Firebase auth mode -> use Firestore live data (falling back to Spreadsheet snapshot if Firestore is empty).
+  // - If Spreadsheet auth mode (without active Firebase staff) -> prefer Spreadsheet data so edits sync across devices.
+  // - If Firebase staff is active -> prefer Firestore live data (falling back to Spreadsheet if Firestore is empty).
+  // - If public visitor -> prefer whichever source is populated, prioritizing Spreadsheet if Spreadsheet has records and Firebase wasn't seeded yet.
   const sheetHasRecords =
     sheetMou.length > 0 ||
     sheetGallery.length > 0 ||
     sheetPublications.length > 0 ||
     sheetInquiries.length > 0;
   const preferSpreadsheetSource =
-    authSource === 'spreadsheet' ||
-    (!firebaseUser && sheetDataLoaded && (gasAuthStatus.supportsAuth || sheetHasRecords));
+    (authSource === 'spreadsheet' && !isFirebaseStaff) ||
+    (!firebaseUser && sheetDataLoaded && sheetHasRecords && liveMou.length === 0 && liveGallery.length === 0 && livePublications.length === 0);
 
   const effectiveLiveMou = useMemo(() => {
     if (preferSpreadsheetSource && sheetDataLoaded) return sheetMou;
@@ -2558,18 +3007,28 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [effectiveLivePubs, dismissedDemoIds]
   );
   const inquiryList = useMemo(() => {
-    if (authSource === 'spreadsheet') {
+    if (authSource === 'spreadsheet' && !isFirebaseStaff) {
       return sheetInquiries.length > 0
         ? sheetInquiries
         : INITIAL_INQUIRIES.filter((item) => !dismissedDemoIds[item.id]);
     }
-    return liveInquiries.length > 0
-      ? liveInquiries
-      : INITIAL_INQUIRIES.filter((item) => !dismissedDemoIds[item.id]);
-  }, [authSource, sheetInquiries, liveInquiries, dismissedDemoIds]);
+    if (liveInquiries.length > 0) return liveInquiries;
+    if (sheetInquiries.length > 0) return sheetInquiries;
+    return INITIAL_INQUIRIES.filter((item) => !dismissedDemoIds[item.id]);
+  }, [authSource, isFirebaseStaff, sheetInquiries, liveInquiries, dismissedDemoIds]);
 
   const loadingData =
     !sheetDataLoaded && (!loadedFlags.mou || !loadedFlags.gallery || !loadedFlags.pubs);
+
+  const firebaseCounts = useMemo(
+    () => ({
+      mou: liveMou.length,
+      gallery: liveGallery.length,
+      publications: livePublications.length,
+      inquiries: liveInquiries.length,
+    }),
+    [liveMou.length, liveGallery.length, livePublications.length, liveInquiries.length]
+  );
 
   const syncDatabaseToSpreadsheet = async (): Promise<SpreadsheetSyncResult> => {
     if (!isAuthorizedStaff) {
@@ -2671,6 +3130,12 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         firestoreConnected,
         firestoreHealth,
         firestoreIssue,
+        firebaseLinked: isFirebaseStaff,
+        firebaseSyncing,
+        lastFirebaseSyncAt,
+        firebaseCounts,
+        connectFirebaseWithGoogle,
+        syncSpreadsheetToFirebase,
         staffAccounts,
         adminCredentials,
         roleInvites,

@@ -2,6 +2,9 @@ import React, { useState } from 'react';
 import {
   AlertTriangle,
   Camera,
+  Check,
+  Copy,
+  Database,
   ExternalLink,
   FileSpreadsheet,
   FileText,
@@ -13,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Sun,
   Trash2,
   UploadCloud,
@@ -32,7 +36,12 @@ import {
   PartnershipInquiry,
   PublicationProof,
 } from '../types/humas';
-import { isGasConfigured } from '../utils/driveUploader';
+import { GAS_CODE_GS_TEMPLATE } from '../data/gasTemplate';
+import {
+  isGasConfigured,
+  normalizeExternalImageUrl,
+  normalizeExternalPdfUrl,
+} from '../utils/driveUploader';
 import { SetupIntegrationPanel } from './SetupIntegrationPanel';
 import { RoleManagementPanel } from './RoleManagementPanel';
 import { SpreadsheetRecapPanel } from './SpreadsheetRecapPanel';
@@ -81,6 +90,10 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     inquiryList,
     roleRequests,
     firestoreIssue,
+    firebaseLinked,
+    firebaseSyncing,
+    connectFirebaseWithGoogle,
+    syncSpreadsheetToFirebase,
     sheetRefreshing,
     lastSheetRefreshAt,
     refreshSpreadsheetNow,
@@ -98,6 +111,8 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
   const [activeTab, setActiveTab] = useState<AdminTab>('mou');
   const [loggingOut, setLoggingOut] = useState(false);
   const [inboxError, setInboxError] = useState('');
+  const [firebaseConnecting, setFirebaseConnecting] = useState(false);
+  const [firebaseBanner, setFirebaseBanner] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
   // --- Confirm Delete State ---
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
@@ -116,6 +131,8 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
   const [mouStatus, setMouStatus] = useState<MouStatus>('Aktif');
   const [logoFile, setLogoFile] = useState<File | null>(null);
   const [pdfFile, setPdfFile] = useState<File | null>(null);
+  const [logoUrlInput, setLogoUrlInput] = useState('');
+  const [pdfUrlInput, setPdfUrlInput] = useState('');
 
   // --- Gallery Modal State ---
   const [galModalOpen, setGalModalOpen] = useState(false);
@@ -125,6 +142,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
   const [galLocation, setGalLocation] = useState('');
   const [galDesc, setGalDesc] = useState('');
   const [galFiles, setGalFiles] = useState<File[]>([]);
+  const [galUrlInput, setGalUrlInput] = useState('');
 
   // --- Publication Modal State ---
   const [pubModalOpen, setPubModalOpen] = useState(false);
@@ -133,12 +151,14 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
   const [pubDate, setPubDate] = useState('2026-11-18');
   const [pubUrl, setPubUrl] = useState('');
   const [pubFile, setPubFile] = useState<File | null>(null);
+  const [pubScreenshotUrlInput, setPubScreenshotUrlInput] = useState('');
 
   // Shared upload progress state
   const [uploading, setUploading] = useState(false);
   const [uploadPercent, setUploadPercent] = useState(0);
   const [uploadStep, setUploadStep] = useState('');
   const [formError, setFormError] = useState('');
+  const [copiedCodeFromModal, setCopiedCodeFromModal] = useState(false);
 
   const handleLogout = async () => {
     setLoggingOut(true);
@@ -192,6 +212,48 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     );
   }
 
+  const handleConnectFirebase = async () => {
+    setFirebaseBanner(null);
+    setFirebaseConnecting(true);
+    try {
+      await connectFirebaseWithGoogle();
+      setFirebaseBanner({
+        type: 'ok',
+        text: 'Firebase Auth & Cloud Firestore terhubung. Perubahan data otomatis tersimpan ganda ke Firebase (Free Tier) & Spreadsheet.',
+      });
+    } catch (err) {
+      setFirebaseBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menghubungkan Firebase Google Auth.',
+      });
+    } finally {
+      setFirebaseConnecting(false);
+    }
+  };
+
+  const handleSyncToFirebase = async () => {
+    setFirebaseBanner(null);
+    try {
+      const res = await syncSpreadsheetToFirebase();
+      setFirebaseBanner({ type: 'ok', text: res.message });
+    } catch (err) {
+      setFirebaseBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menyinkronkan data ke Firebase Firestore.',
+      });
+    }
+  };
+
+  const handleCopyGasCodeFromModal = async () => {
+    try {
+      await navigator.clipboard.writeText(GAS_CODE_GS_TEMPLATE);
+      setCopiedCodeFromModal(true);
+      setTimeout(() => setCopiedCodeFromModal(false), 2200);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  };
+
   const openNewMouModal = () => {
     setEditingMou(null);
     setPartnerName('');
@@ -203,6 +265,8 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     setMouStatus('Aktif');
     setLogoFile(null);
     setPdfFile(null);
+    setLogoUrlInput('');
+    setPdfUrlInput('');
     setFormError('');
     setUploadPercent(0);
     setUploadStep('');
@@ -220,10 +284,19 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     setMouStatus(item.status);
     setLogoFile(null);
     setPdfFile(null);
+    setLogoUrlInput(item.logoUrl || '');
+    setPdfUrlInput(item.pdfPreviewUrl || '');
     setFormError('');
     setUploadPercent(0);
     setUploadStep('');
     setMouModalOpen(true);
+  };
+
+  const validateOptionalHttps = (raw: string, label: string) => {
+    const clean = raw.trim();
+    if (clean && !/^https?:\/\/.+/i.test(clean)) {
+      throw new Error(`${label} harus berupa tautan URL yang valid diawali https://`);
+    }
   };
 
   const handleSaveMou = async (e: React.FormEvent) => {
@@ -234,10 +307,31 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     setUploadStep('Mempersiapkan dokumen MoU...');
 
     try {
+      validateOptionalHttps(logoUrlInput, 'URL Logo Mitra');
+      validateOptionalHttps(pdfUrlInput, 'URL PDF MoU');
+
       let logoDriveId = editingMou?.logoDriveId || '';
       let logoUrl = editingMou?.logoUrl || '';
       let pdfDriveId = editingMou?.pdfDriveId || '';
       let pdfPreviewUrl = editingMou?.pdfPreviewUrl || '';
+
+      if (logoUrlInput.trim() && logoUrlInput.trim() !== (editingMou?.logoUrl || '').trim()) {
+        const normalized = normalizeExternalImageUrl(logoUrlInput);
+        logoDriveId = normalized.driveId;
+        logoUrl = normalized.url;
+      } else if (!logoUrlInput.trim() && !logoFile) {
+        logoDriveId = '';
+        logoUrl = '';
+      }
+
+      if (pdfUrlInput.trim() && pdfUrlInput.trim() !== (editingMou?.pdfPreviewUrl || '').trim()) {
+        const normalized = normalizeExternalPdfUrl(pdfUrlInput);
+        pdfDriveId = normalized.driveId;
+        pdfPreviewUrl = normalized.url;
+      } else if (!pdfUrlInput.trim() && !pdfFile) {
+        pdfDriveId = '';
+        pdfPreviewUrl = '';
+      }
 
       if (logoFile) {
         const resLogo = await uploadAssetToDrive(logoFile, 'partner_logos', (p, msg) => {
@@ -259,9 +353,9 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
 
       setUploadPercent(95);
       setUploadStep(
-        authSource === 'spreadsheet'
-          ? 'Menyimpan metadata MoU ke Google Spreadsheet...'
-          : 'Menyimpan metadata MoU ke Cloud Firestore...'
+        firebaseLinked
+          ? 'Menyimpan metadata MoU ke Firebase Firestore & Spreadsheet...'
+          : 'Menyimpan metadata MoU ke Google Spreadsheet...'
       );
       await saveMouPartner(
         {
@@ -292,17 +386,25 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
   const handleSaveGallery = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
-    if (galFiles.length === 0) {
-      setFormError('Pilih minimal 1 foto dokumentasi kegiatan.');
+    const manualGalUrl = galUrlInput.trim();
+    if (galFiles.length === 0 && !manualGalUrl) {
+      setFormError('Pilih minimal 1 foto atau masukkan tautan URL gambar (https://...).');
       return;
     }
 
     setUploading(true);
     setUploadPercent(5);
-    setUploadStep('Memulai unggahan foto ke Google Drive...');
+    setUploadStep('Memulai unggahan foto...');
 
     try {
+      validateOptionalHttps(manualGalUrl, 'URL Foto Dokumentasi');
       const uploadedImages: Array<{ driveId: string; url: string }> = [];
+
+      if (manualGalUrl) {
+        const normalized = normalizeExternalImageUrl(manualGalUrl);
+        uploadedImages.push({ driveId: normalized.driveId, url: normalized.url });
+      }
+
       for (let i = 0; i < galFiles.length; i++) {
         const file = galFiles[i];
         const res = await uploadAssetToDrive(file, 'activity_gallery', (p, msg) => {
@@ -321,9 +423,9 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
 
       setUploadPercent(95);
       setUploadStep(
-        authSource === 'spreadsheet'
-          ? 'Menyimpan metadata galeri ke Google Spreadsheet...'
-          : 'Menyimpan metadata galeri ke Cloud Firestore...'
+        firebaseLinked
+          ? 'Menyimpan metadata galeri ke Firebase Firestore & Spreadsheet...'
+          : 'Menyimpan metadata galeri ke Google Spreadsheet...'
       );
       await addActivityGallery({
         title: galTitle,
@@ -338,6 +440,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
       setGalLocation('');
       setGalDesc('');
       setGalFiles([]);
+      setGalUrlInput('');
       setGalModalOpen(false);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Gagal mengunggah foto kegiatan.');
@@ -354,8 +457,15 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
     setUploadStep('Memproses bukti publikasi...');
 
     try {
+      validateOptionalHttps(pubScreenshotUrlInput, 'URL Screenshot Bukti Tayang');
       let screenshotDriveId = '';
       let screenshotUrl = '';
+
+      if (pubScreenshotUrlInput.trim()) {
+        const normalized = normalizeExternalImageUrl(pubScreenshotUrlInput);
+        screenshotDriveId = normalized.driveId;
+        screenshotUrl = normalized.url;
+      }
 
       if (pubFile) {
         const res = await uploadAssetToDrive(pubFile, 'publication_proofs', (p, msg) => {
@@ -368,9 +478,9 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
 
       setUploadPercent(95);
       setUploadStep(
-        authSource === 'spreadsheet'
-          ? 'Menyimpan metadata publikasi ke Google Spreadsheet...'
-          : 'Menyimpan metadata publikasi ke Cloud Firestore...'
+        firebaseLinked
+          ? 'Menyimpan metadata publikasi ke Firebase Firestore & Spreadsheet...'
+          : 'Menyimpan metadata publikasi ke Google Spreadsheet...'
       );
       await addPublicationProof({
         title: pubTitle,
@@ -385,6 +495,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
       setPubMedia('');
       setPubUrl('');
       setPubFile(null);
+      setPubScreenshotUrlInput('');
       setPubModalOpen(false);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Gagal menyimpan bukti publikasi.');
@@ -436,7 +547,12 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
             <span>Role: {staffRole === 'admin' ? 'Admin Sekolah' : 'Staf HUMAS'}</span>
             <span aria-hidden="true">·</span>
             <span>
-              Database: {authSource === 'spreadsheet' ? 'Google Spreadsheet' : 'Cloud Firestore'}
+              Database:{' '}
+              {firebaseLinked
+                ? 'Firebase Firestore (Free Tier) + Spreadsheet'
+                : authSource === 'spreadsheet'
+                  ? 'Google Spreadsheet (Firebase belum tertaut)'
+                  : 'Cloud Firestore'}
             </span>
             <span aria-hidden="true">·</span>
             <span>
@@ -453,6 +569,28 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {!firebaseLinked ? (
+            <button
+              type="button"
+              disabled={firebaseConnecting}
+              onClick={handleConnectFirebase}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-xs font-semibold text-[#0284C7] dark:text-sky-300 hover:opacity-90 cursor-pointer disabled:opacity-60"
+            >
+              <Database className="w-3.5 h-3.5" />
+              <span>{firebaseConnecting ? 'Menghubungkan...' : 'Hubungkan Firebase'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={firebaseSyncing}
+              onClick={handleSyncToFirebase}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:opacity-90 cursor-pointer disabled:opacity-60"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>{firebaseSyncing ? 'Menyinkronkan Firebase...' : 'Sinkron ke Firebase'}</span>
+            </button>
+          )}
+
           {isAdmin && resolvedTab !== 'roles' && (
             <button
               type="button"
@@ -507,6 +645,26 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
           </button>
         </div>
       </div>
+
+      {firebaseBanner && (
+        <div
+          className={`mb-6 rounded-2xl border p-4 flex items-start justify-between gap-3 text-xs ${
+            firebaseBanner.type === 'error'
+              ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50/80 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200'
+              : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+          }`}
+        >
+          <span className="leading-relaxed font-medium">{firebaseBanner.text}</span>
+          <button
+            type="button"
+            onClick={() => setFirebaseBanner(null)}
+            aria-label="Tutup pemberitahuan"
+            className="p-0.5 rounded hover:bg-black/5 cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Firestore Diagnostic Notice (if custom project missing rules or offline) */}
       {firestoreIssue && (
@@ -1021,8 +1179,8 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Logo Mitra (PNG/JPG/WEBP)
                   </label>
                   <input
@@ -1031,9 +1189,17 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
                     onChange={(e) => setLogoFile(e.target.files?.[0] || null)}
                     className="w-full text-xs text-slate-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-100 dark:file:bg-slate-800 file:text-xs file:font-semibold"
                   />
+                  <input
+                    type="url"
+                    maxLength={500}
+                    value={logoUrlInput}
+                    onChange={(e) => setLogoUrlInput(e.target.value)}
+                    placeholder="Atau tempel URL Logo (https://drive.google.com/...)"
+                    className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950 text-xs"
+                  />
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Berkas Dokumen MoU (PDF)
                   </label>
                   <input
@@ -1041,6 +1207,14 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
                     accept="application/pdf"
                     onChange={(e) => setPdfFile(e.target.files?.[0] || null)}
                     className="w-full text-xs text-slate-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-100 dark:file:bg-slate-800 file:text-xs file:font-semibold"
+                  />
+                  <input
+                    type="url"
+                    maxLength={500}
+                    value={pdfUrlInput}
+                    onChange={(e) => setPdfUrlInput(e.target.value)}
+                    placeholder="Atau tempel URL PDF MoU (https://drive.google.com/...)"
+                    className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950 text-xs"
                   />
                 </div>
               </div>
@@ -1061,7 +1235,24 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
               )}
 
               {formError && (
-                <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{formError}</p>
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300 space-y-2 leading-relaxed">
+                  <p className="font-medium">{formError}</p>
+                  {/driveapp|akses.*ditolak/i.test(formError) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleCopyGasCodeFromModal}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F172A] dark:bg-[#0284C7] text-white text-[11px] font-semibold cursor-pointer"
+                      >
+                        {copiedCodeFromModal ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedCodeFromModal ? 'Code.gs Tersalin' : 'Salin Code.gs Terbaru'}</span>
+                      </button>
+                      <span className="text-[11px] text-rose-600 dark:text-rose-300">
+                        atau tempel link Drive/URL langsung di kolom URL di atas agar langsung tersimpan.
+                      </span>
+                    </div>
+                  )}
+                </div>
               )}
 
               <div className="flex justify-end gap-3 pt-3">
@@ -1177,7 +1368,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
                 />
               </div>
 
-              <div>
+              <div className="space-y-2">
                 <label className="block text-xs font-semibold mb-1">
                   Pilih Foto Kegiatan (maks. 10 foto)
                 </label>
@@ -1185,9 +1376,17 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
                   type="file"
                   accept="image/*"
                   multiple
-                  required
+                  required={!galUrlInput.trim()}
                   onChange={(e) => setGalFiles(Array.from(e.target.files || []).slice(0, 10))}
                   className="w-full text-xs text-slate-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-100 dark:file:bg-slate-800 file:text-xs file:font-semibold"
+                />
+                <input
+                  type="url"
+                  maxLength={500}
+                  value={galUrlInput}
+                  onChange={(e) => setGalUrlInput(e.target.value)}
+                  placeholder="Atau tempel URL Foto (https://drive.google.com/...)"
+                  className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950 text-xs"
                 />
               </div>
 
@@ -1207,7 +1406,24 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
               )}
 
               {formError && (
-                <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{formError}</p>
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300 space-y-2 leading-relaxed">
+                  <p className="font-medium">{formError}</p>
+                  {/driveapp|akses.*ditolak/i.test(formError) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleCopyGasCodeFromModal}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F172A] dark:bg-[#0284C7] text-white text-[11px] font-semibold cursor-pointer"
+                      >
+                        {copiedCodeFromModal ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedCodeFromModal ? 'Code.gs Tersalin' : 'Salin Code.gs Terbaru'}</span>
+                      </button>
+                      <span className="text-[11px] text-rose-600 dark:text-rose-300">
+                        atau tempel link Google Drive/URL foto langsung di atas.
+                      </span>
+                    </div>
+                  )}
+                </div>
               )}
 
               <div className="flex justify-end gap-3 pt-3">
@@ -1310,7 +1526,7 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
                 />
               </div>
 
-              <div>
+              <div className="space-y-2">
                 <label className="block text-xs font-semibold mb-1">
                   Tangkapan Layar Bukti Tayang (Screenshot)
                 </label>
@@ -1319,6 +1535,14 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
                   accept="image/*"
                   onChange={(e) => setPubFile(e.target.files?.[0] || null)}
                   className="w-full text-xs text-slate-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-100 dark:file:bg-slate-800 file:text-xs file:font-semibold"
+                />
+                <input
+                  type="url"
+                  maxLength={500}
+                  value={pubScreenshotUrlInput}
+                  onChange={(e) => setPubScreenshotUrlInput(e.target.value)}
+                  placeholder="Atau tempel URL Screenshot (https://drive.google.com/...)"
+                  className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950 text-xs"
                 />
               </div>
 
@@ -1338,7 +1562,24 @@ export const AdminWorkspace: React.FC<{ onBackToPublic: () => void }> = ({
               )}
 
               {formError && (
-                <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{formError}</p>
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300 space-y-2 leading-relaxed">
+                  <p className="font-medium">{formError}</p>
+                  {/driveapp|akses.*ditolak/i.test(formError) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleCopyGasCodeFromModal}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F172A] dark:bg-[#0284C7] text-white text-[11px] font-semibold cursor-pointer"
+                      >
+                        {copiedCodeFromModal ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedCodeFromModal ? 'Code.gs Tersalin' : 'Salin Code.gs Terbaru'}</span>
+                      </button>
+                      <span className="text-[11px] text-rose-600 dark:text-rose-300">
+                        atau tempel link screenshot langsung di atas.
+                      </span>
+                    </div>
+                  )}
+                </div>
               )}
 
               <div className="flex justify-end gap-3 pt-3">

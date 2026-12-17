@@ -18,6 +18,8 @@ export interface DriveUploadResult {
   mimeType: string;
   previewUrl: string;
   imageUrl: string;
+  sharingMode?: string;
+  sharingWarning?: string;
   simulated?: boolean;
 }
 
@@ -352,6 +354,37 @@ export async function testGasConnection(rawUrl: string): Promise<GasConnectionTe
   }
 }
 
+export function extractDriveIdFromUrl(url: string): string {
+  const s = url.trim();
+  if (!s) return '';
+  const match = s.match(/\/d\/([a-zA-Z0-9_-]+)/) || s.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  return match ? match[1] : '';
+}
+
+export function normalizeExternalImageUrl(rawUrl: string): { driveId: string; url: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { driveId: '', url: '' };
+  if (/drive\.google\.com/i.test(trimmed)) {
+    const driveId = extractDriveIdFromUrl(trimmed);
+    if (driveId) {
+      return { driveId, url: getDriveImageViewUrl(driveId) };
+    }
+  }
+  return { driveId: '', url: trimmed };
+}
+
+export function normalizeExternalPdfUrl(rawUrl: string): { driveId: string; url: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { driveId: '', url: '' };
+  if (/drive\.google\.com/i.test(trimmed)) {
+    const driveId = extractDriveIdFromUrl(trimmed);
+    if (driveId) {
+      return { driveId, url: getDrivePdfPreviewUrl(driveId) };
+    }
+  }
+  return { driveId: '', url: trimmed };
+}
+
 export function getDrivePdfPreviewUrl(fileId: string): string {
   if (!fileId) return '';
   return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview`;
@@ -360,6 +393,79 @@ export function getDrivePdfPreviewUrl(fileId: string): string {
 export function getDriveImageViewUrl(fileId: string): string {
   if (!fileId) return '';
   return `https://lh3.googleusercontent.com/d/${encodeURIComponent(fileId)}`;
+}
+
+async function compressImageForDrive(file: File): Promise<{
+  base64Data: string;
+  mimeType: string;
+  fileName: string;
+}> {
+  const isCompressibleImage =
+    /^image\/(jpeg|jpg|png|webp)$/i.test(file.type) && file.size > 380 * 1024;
+
+  if (!isCompressibleImage || typeof document === 'undefined') {
+    const base64Data = await fileToBase64(file);
+    return {
+      base64Data,
+      mimeType: file.type || 'application/octet-stream',
+      fileName: file.name,
+    };
+  }
+
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') resolve(reader.result);
+        else reject(new Error('Gagal membaca gambar.'));
+      };
+      reader.onerror = () => reject(new Error('Gagal memuat gambar.'));
+      reader.readAsDataURL(file);
+    });
+
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('Gambar tidak dapat dirender.'));
+      image.src = dataUrl;
+    });
+
+    const maxDim = 1280;
+    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+    const targetWidth = Math.max(1, Math.round(img.width * scale));
+    const targetHeight = Math.max(1, Math.round(img.height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas tidak tersedia');
+
+    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+    const keepPng = file.type === 'image/png' && file.size < 900 * 1024;
+    const outMime = keepPng ? 'image/png' : 'image/jpeg';
+    const outDataUrl = canvas.toDataURL(outMime, 0.82);
+    const commaIdx = outDataUrl.indexOf(',');
+    if (commaIdx === -1) throw new Error('Output kompresi tidak valid');
+    const compressedBase64 = outDataUrl.slice(commaIdx + 1);
+    const outName =
+      outMime === 'image/jpeg'
+        ? file.name.replace(/\.(png|webp)$/i, '.jpg')
+        : file.name;
+
+    return {
+      base64Data: compressedBase64,
+      mimeType: outMime,
+      fileName: outName,
+    };
+  } catch {
+    const base64Data = await fileToBase64(file);
+    return {
+      base64Data,
+      mimeType: file.type || 'application/octet-stream',
+      fileName: file.name,
+    };
+  }
 }
 
 export function fileToBase64(file: File): Promise<string> {
@@ -396,8 +502,8 @@ export async function uploadFileToDrive(
     throw new Error(`Ukuran berkas "${file.name}" melebihi batas maksimal 15 MB.`);
   }
 
-  onProgress?.(15, `Mengonversi ${file.name} ke Base64...`);
-  const base64Data = await fileToBase64(file);
+  onProgress?.(15, `Mengoptimalkan ${file.name} untuk unggahan Drive...`);
+  const prepared = await compressImageForDrive(file);
 
   const gasUrl = getGasWebAppUrl();
   if (!gasUrl) {
@@ -414,8 +520,8 @@ export async function uploadFileToDrive(
     return {
       success: true,
       fileId: simulatedId,
-      fileName: file.name,
-      mimeType: file.type || 'application/octet-stream',
+      fileName: prepared.fileName,
+      mimeType: prepared.mimeType,
       previewUrl: '',
       imageUrl: fallbackImageUrl,
       simulated: true,
@@ -427,14 +533,14 @@ export async function uploadFileToDrive(
     throw new Error(validation.error || 'URL Web App Google Apps Script tidak valid.');
   }
 
-  onProgress?.(45, `Mengirim ${file.name} ke Google Drive Sekolah...`);
+  onProgress?.(45, `Mengirim ${prepared.fileName} ke Google Drive Sekolah...`);
 
   const payload = {
     action: 'upload',
     folder,
-    fileName: file.name,
-    mimeType: file.type || 'application/octet-stream',
-    base64Data,
+    fileName: prepared.fileName,
+    mimeType: prepared.mimeType,
+    base64Data: prepared.base64Data,
     ...(authCtx || {}),
   };
 
@@ -461,13 +567,15 @@ export async function uploadFileToDrive(
     throw new Error(`Server Google Apps Script mengembalikan status HTTP ${response.status}.`);
   }
 
-  onProgress?.(85, 'Memverifikasi izin akses publik Google Drive...');
+  onProgress?.(85, 'Memverifikasi izin akses Google Drive...');
 
   let json: {
     status?: string;
     fileId?: string;
     fileName?: string;
     mimeType?: string;
+    sharingMode?: string;
+    sharingWarning?: string;
     error?: string;
   };
   try {
@@ -477,7 +585,19 @@ export async function uploadFileToDrive(
   }
 
   if (json.status !== 'success' || !json.fileId) {
-    throw new Error(json.error || 'Google Apps Script gagal menyimpan berkas ke Google Drive.');
+    const rawErr = json.error || 'Google Apps Script gagal menyimpan berkas ke Google Drive.';
+    if (/driveapp|akses ditolak|access denied|permission|izin untuk memanggil/i.test(rawErr)) {
+      const driveErr = new Error(
+        `Akses Google Drive ditolak oleh Google Apps Script (${rawErr}). ` +
+        `Solusi: (1) Salin Code.gs terbaru lalu tempel di script.google.com, ` +
+        `(2) Jalankan fungsi "cekIzinDrive" 1x & beri izin (Allow), ` +
+        `(3) Deploy -> Manage deployments -> Edit -> Version: New version. ` +
+        `Atau gunakan kolom tautan URL langsung (https://...) di bawah.`
+      );
+      (driveErr as Error & { code?: string }).code = 'drive_access_denied';
+      throw driveErr;
+    }
+    throw new Error(rawErr);
   }
 
   onProgress?.(100, 'Berhasil diunggah ke Google Drive.');
@@ -485,10 +605,12 @@ export async function uploadFileToDrive(
   return {
     success: true,
     fileId: json.fileId,
-    fileName: json.fileName || file.name,
-    mimeType: json.mimeType || file.type,
+    fileName: json.fileName || prepared.fileName,
+    mimeType: json.mimeType || prepared.mimeType,
     previewUrl: getDrivePdfPreviewUrl(json.fileId),
     imageUrl: getDriveImageViewUrl(json.fileId),
+    sharingMode: json.sharingMode,
+    sharingWarning: json.sharingWarning,
     simulated: false,
   };
 }

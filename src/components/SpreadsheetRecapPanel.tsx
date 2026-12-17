@@ -3,13 +3,16 @@ import {
   AlertTriangle,
   BarChart3,
   CheckCircle2,
+  Database,
   Download,
   ExternalLink,
   FileSpreadsheet,
   RefreshCw,
   Settings,
+  ShieldCheck,
 } from 'lucide-react';
 import { useHumas } from '../context/HumasContext';
+import { activeFirebaseConfig } from '../firebase';
 import {
   GalleryCategory,
   InquiryStatus,
@@ -53,6 +56,13 @@ export const SpreadsheetRecapPanel: React.FC<{
     lastSheetSyncAt,
     sheetSyncing,
     syncDatabaseToSpreadsheet,
+    firestoreConnected,
+    firebaseLinked,
+    firebaseSyncing,
+    lastFirebaseSyncAt,
+    firebaseCounts,
+    connectFirebaseWithGoogle,
+    syncSpreadsheetToFirebase,
   } = useHumas();
 
   const [syncResult, setSyncResult] = useState<{
@@ -60,6 +70,12 @@ export const SpreadsheetRecapPanel: React.FC<{
     message: string;
     needsCodeUpdate?: boolean;
   }>({ type: 'idle', message: '' });
+
+  const [fbResult, setFbResult] = useState<{
+    type: 'idle' | 'ok' | 'error';
+    message: string;
+  }>({ type: 'idle', message: '' });
+  const [fbConnecting, setFbConnecting] = useState(false);
 
   const stats = useMemo(() => {
     const mouAktif = mouList.filter((m) => m.status === 'Aktif').length;
@@ -110,6 +126,38 @@ export const SpreadsheetRecapPanel: React.FC<{
         type: 'error',
         message: res.message,
         needsCodeUpdate: res.needsCodeUpdate,
+      });
+    }
+  };
+
+  const handleConnectFirebase = async () => {
+    setFbResult({ type: 'idle', message: '' });
+    setFbConnecting(true);
+    try {
+      await connectFirebaseWithGoogle();
+      setFbResult({
+        type: 'ok',
+        message: 'Akun Google Firebase Sekolah berhasil ditautkan. Anda kini dapat menyinkronkan data ke Cloud Firestore.',
+      });
+    } catch (err) {
+      setFbResult({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Gagal menghubungkan Firebase Auth.',
+      });
+    } finally {
+      setFbConnecting(false);
+    }
+  };
+
+  const handleSyncToFirebase = async () => {
+    setFbResult({ type: 'idle', message: '' });
+    try {
+      const res = await syncSpreadsheetToFirebase();
+      setFbResult({ type: 'ok', message: res.message });
+    } catch (err) {
+      setFbResult({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Gagal menyinkronkan ke Firebase Firestore.',
       });
     }
   };
@@ -329,6 +377,99 @@ export const SpreadsheetRecapPanel: React.FC<{
                 )}
               </div>
             </div>
+          </div>
+        )}
+      </div>
+
+      {/* Integrasi Firebase Cloud Firestore (Spark Free Tier & Keamanan Data) */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-sky-50 dark:bg-sky-950/40 text-[#0284C7] dark:text-sky-400 flex items-center justify-center shrink-0">
+              <Database className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-white">
+                  Database Firebase Firestore (Spark Free Tier)
+                </h2>
+                <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900/50">
+                  Gratis · Aman &amp; Terenkripsi
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                Hanya menyimpan metadata teks &amp; tautan URL (tanpa file biner/gambar di Firestore), pembacaan publik 1x via <code className="font-mono">getDocs(limit 50)</code>, dan sinkronisasi idempoten (melewati data identik) agar sangat hemat di batas gratis Firebase Spark (1 GiB, 50rb baca/hari, 20rb tulis/hari).
+              </p>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-2 text-xs text-slate-600 dark:text-slate-300">
+                <span>
+                  Proyek:{' '}
+                  <strong className="font-mono">{activeFirebaseConfig.projectId || '-'}</strong>
+                </span>
+                <span>
+                  Server Firestore:{' '}
+                  <strong className={firestoreConnected ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600'}>
+                    {firestoreConnected ? 'Terhubung' : 'Offline'}
+                  </strong>
+                </span>
+                <span>
+                  Status Tulis:{' '}
+                  <strong className={firebaseLinked ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600'}>
+                    {firebaseLinked ? 'Dual-Sync Aktif (Terverifikasi)' : 'Perlu Hubungkan Google Sekolah'}
+                  </strong>
+                </span>
+                {lastFirebaseSyncAt && (
+                  <span>
+                    Sinkron Firebase: <strong className="font-mono">{lastFirebaseSyncAt}</strong>
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 font-mono">
+                Tersimpan di Firestore: {firebaseCounts.mou} MoU · {firebaseCounts.gallery} Galeri · {firebaseCounts.publications} Publikasi · {firebaseCounts.inquiries} Pengajuan
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {!firebaseLinked ? (
+              <button
+                type="button"
+                disabled={fbConnecting}
+                onClick={handleConnectFirebase}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0284C7] hover:bg-[#0369A1] text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>{fbConnecting ? 'Menghubungkan...' : 'Hubungkan Akun Google Firebase'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={firebaseSyncing}
+                onClick={handleSyncToFirebase}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0284C7] hover:bg-[#0369A1] text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+              >
+                <RefreshCw className={`w-4 h-4 ${firebaseSyncing ? 'animate-spin' : ''}`} />
+                <span>
+                  {firebaseSyncing ? 'Menyinkronkan...' : 'Sinkronkan Spreadsheet → Firebase'}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {fbResult.message && (
+          <div
+            className={`mt-4 rounded-xl border p-3.5 text-xs flex items-start gap-2 font-medium ${
+              fbResult.type === 'error'
+                ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200'
+                : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+            }`}
+          >
+            {fbResult.type === 'error' ? (
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+            )}
+            <span className="leading-relaxed">{fbResult.message}</span>
           </div>
         )}
       </div>

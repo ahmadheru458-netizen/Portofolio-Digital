@@ -90,10 +90,15 @@ function doGet() {
 
 // Jalankan fungsi ini sekali di editor Apps Script untuk memberi izin Drive & Spreadsheet
 function cekIzinDrive() {
+  var root = DriveApp.getRootFolder();
   var folder = getOrCreateTargetFolder('mou_pdf');
   var ss = getOrCreateSpreadsheet();
   ensureAllSheetsStructure(ss);
-  Logger.log('Akses Drive & Spreadsheet aktif. Folder: ' + folder.getName() + ' | Sheet: ' + ss.getUrl());
+  Logger.log(
+    'Akses Drive & Spreadsheet aktif. Root: ' + root.getName() +
+    ' | Folder target: ' + folder.getName() +
+    ' | Sheet: ' + ss.getUrl()
+  );
 }
 
 function doPost(e) {
@@ -1160,6 +1165,45 @@ function normalizeDrivePdfUrl_(url) {
 
 // ==================== GOOGLE DRIVE HANDLERS ====================
 
+function createBlobFileSafe_(folder, blob) {
+  try {
+    return folder.createFile(blob);
+  } catch (err) {
+    try {
+      return DriveApp.getRootFolder().createFile(blob);
+    } catch (rootErr) {
+      var msg = rootErr && rootErr.message ? rootErr.message : String(rootErr);
+      if (/akses ditolak|access denied|permission|izin/i.test(msg)) {
+        throw new Error(
+          'Akses Google Drive belum diizinkan pada Apps Script (' + msg + '). ' +
+          'Buka script.google.com -> pilih fungsi "cekIzinDrive" di toolbar atas -> klik Run & beri izin (Allow), lalu Deploy -> Manage deployments -> Edit -> New version -> Deploy.'
+        );
+      }
+      throw rootErr;
+    }
+  }
+}
+
+function applySafeDriveSharing_(file) {
+  try {
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    return { mode: 'anyone_with_link', warning: '' };
+  } catch (errPublic) {
+    try {
+      file.setSharing(DriveApp.Access.DOMAIN_WITH_LINK, DriveApp.Permission.VIEW);
+      return {
+        mode: 'domain_with_link',
+        warning: 'Domain sekolah membatasi berbagi publik; file disimpan dengan akses internal domain sekolah.',
+      };
+    } catch (errDomain) {
+      return {
+        mode: 'owner_only',
+        warning: 'Kebijakan Google Drive membatasi ubah izin berbagi otomatis; file tetap tersimpan aman di Google Drive Anda.',
+      };
+    }
+  }
+}
+
 function handleUpload(body) {
   var fileName = body.fileName || 'berkas_humas_' + Date.now();
   var mimeType = body.mimeType || 'application/octet-stream';
@@ -1173,9 +1217,8 @@ function handleUpload(body) {
   var targetFolder = getOrCreateTargetFolder(folderKey);
   var decodedBytes = Utilities.base64Decode(base64Data);
   var blob = Utilities.newBlob(decodedBytes, mimeType, fileName);
-  var file = targetFolder.createFile(blob);
-
-  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  var file = createBlobFileSafe_(targetFolder, blob);
+  var shareInfo = applySafeDriveSharing_(file);
 
   return jsonResponse({
     status: 'success',
@@ -1183,6 +1226,8 @@ function handleUpload(body) {
     fileName: file.getName(),
     mimeType: file.getMimeType(),
     viewUrl: file.getUrl(),
+    sharingMode: shareInfo.mode,
+    sharingWarning: shareInfo.warning,
   });
 }
 
@@ -1190,8 +1235,12 @@ function handleDelete(fileId) {
   if (!fileId) {
     throw new Error('fileId wajib diisi untuk operasi hapus.');
   }
-  var file = DriveApp.getFileById(fileId);
-  file.setTrashed(true);
+  try {
+    var file = DriveApp.getFileById(fileId);
+    file.setTrashed(true);
+  } catch (err) {
+    // Non-blocking jika file sudah terhapus atau milik folder eksternal
+  }
   return jsonResponse({
     status: 'success',
     deletedFileId: fileId,
@@ -1200,7 +1249,11 @@ function handleDelete(fileId) {
 
 function getRootFolder() {
   if (ROOT_FOLDER_ID && ROOT_FOLDER_ID !== 'GANTI_DENGAN_ID_FOLDER_GOOGLE_DRIVE_SEKOLAH') {
-    return DriveApp.getFolderById(ROOT_FOLDER_ID);
+    try {
+      return DriveApp.getFolderById(ROOT_FOLDER_ID);
+    } catch (err) {
+      // Fallback ke My Drive jika ROOT_FOLDER_ID tidak dapat diakses akun penyebar skrip
+    }
   }
   return DriveApp.getRootFolder();
 }
@@ -1208,12 +1261,24 @@ function getRootFolder() {
 function getOrCreateTargetFolder(folderKey) {
   var rootFolder = getRootFolder();
   var subfolderName = SUBFOLDER_MAP[folderKey] || '99_Lainnya_HumasLoka';
-  var folders = rootFolder.getFoldersByName(subfolderName);
-
-  if (folders.hasNext()) {
-    return folders.next();
+  try {
+    var folders = rootFolder.getFoldersByName(subfolderName);
+    if (folders.hasNext()) {
+      return folders.next();
+    }
+    return rootFolder.createFolder(subfolderName);
+  } catch (err) {
+    try {
+      var myDrive = DriveApp.getRootFolder();
+      var fallbackFolders = myDrive.getFoldersByName(subfolderName);
+      if (fallbackFolders.hasNext()) {
+        return fallbackFolders.next();
+      }
+      return myDrive.createFolder(subfolderName);
+    } catch (err2) {
+      return rootFolder;
+    }
   }
-  return rootFolder.createFolder(subfolderName);
 }
 
 // ==================== GOOGLE SPREADSHEET SYNC & REKAP ====================

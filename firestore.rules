@@ -63,12 +63,11 @@ service cloud.firestore {
 
     function isAuthorizedStaff() {
       return isPrimaryAdmin() || (
-        hasVerifiedTokenEmail() &&
+        isVerifiedUser() &&
         hasRoleDoc() &&
         getRoleDoc().isActive == true &&
         getRoleDoc().role in ['admin', 'humas'] &&
-        getRoleDoc().email == request.auth.token.email.lower() &&
-        (getRoleDoc().role == 'humas' || request.auth.token.email_verified == true)
+        getRoleDoc().email == request.auth.token.email.lower()
       );
     }
 
@@ -330,7 +329,7 @@ service cloud.firestore {
     // 5. Role Assignments Directory (Managed Strictly by Verified Admin Sekolah)
     match /admins/{adminUid} {
       allow get: if isValidId(adminUid) && (
-        (hasVerifiedTokenEmail() && request.auth.uid == adminUid && (resource == null || existing().email == request.auth.token.email.lower())) ||
+        (isVerifiedUser() && request.auth.uid == adminUid && (resource == null || existing().email == request.auth.token.email.lower())) ||
         isSuperAdmin()
       );
       allow list: if isSuperAdmin();
