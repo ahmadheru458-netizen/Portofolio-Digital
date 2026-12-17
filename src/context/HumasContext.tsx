@@ -237,21 +237,60 @@ interface HumasContextValue {
 
 const HumasContext = createContext<HumasContextValue | null>(null);
 
+const SHEET_SESSION_KEY = 'humasloka_sheet_session';
+
+function readStoredSheetSession(): { token: string; user: SpreadsheetUserSession } | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(SHEET_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { token?: string; user?: SpreadsheetUserSession };
+    if (parsed?.token && parsed?.user?.email) {
+      return { token: parsed.token, user: parsed.user };
+    }
+  } catch {
+    // Ignore blocked sessionStorage
+  }
+  return null;
+}
+
+function writeStoredSheetSession(token: string, user: SpreadsheetUserSession | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (token && user) {
+      window.sessionStorage.setItem(SHEET_SESSION_KEY, JSON.stringify({ token, user }));
+    } else {
+      window.sessionStorage.removeItem(SHEET_SESSION_KEY);
+    }
+  } catch {
+    // Ignore blocked sessionStorage
+  }
+}
+
 export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // Theme
   const [isDark, setIsDark] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
-    return window.localStorage.getItem('humasloka_theme') === 'dark';
+    try {
+      return window.localStorage.getItem('humasloka_theme') === 'dark';
+    } catch {
+      return false;
+    }
   });
 
   useEffect(() => {
     const root = document.documentElement;
-    if (isDark) {
-      root.classList.add('dark');
-      window.localStorage.setItem('humasloka_theme', 'dark');
-    } else {
-      root.classList.remove('dark');
-      window.localStorage.setItem('humasloka_theme', 'light');
+    try {
+      if (isDark) {
+        root.classList.add('dark');
+        window.localStorage.setItem('humasloka_theme', 'dark');
+      } else {
+        root.classList.remove('dark');
+        window.localStorage.setItem('humasloka_theme', 'light');
+      }
+    } catch {
+      if (isDark) root.classList.add('dark');
+      else root.classList.remove('dark');
     }
   }, [isDark]);
 
@@ -272,10 +311,16 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const bootstrapInFlightRef = useRef<Record<string, Promise<boolean>>>({});
   const resolveRoleInFlightRef = useRef<Record<string, Promise<boolean>>>({});
 
-  // Spreadsheet Auth state (session token strictly held in React memory / ref, never persisted in web storage)
-  const [sheetUser, setSheetUser] = useState<SpreadsheetUserSession | null>(null);
-  const [sheetSessionToken, setSheetSessionToken] = useState<string>('');
-  const sheetSessionTokenRef = useRef<string>('');
+  // Spreadsheet Auth state (restored only within active browser tab sessionStorage)
+  const initialStoredSession = useMemo(() => readStoredSheetSession(), []);
+  const [sheetUser, setSheetUser] = useState<SpreadsheetUserSession | null>(
+    initialStoredSession?.user || null
+  );
+  const [sheetSessionToken, setSheetSessionToken] = useState<string>(
+    initialStoredSession?.token || ''
+  );
+  const sheetSessionTokenRef = useRef<string>(initialStoredSession?.token || '');
+  const lastSheetLoginAtRef = useRef<number>(0);
   const [sessionNotice, setSessionNotice] = useState<string>('');
   const clearSessionNotice = useCallback(() => setSessionNotice(''), []);
   const [sheetRefreshing, setSheetRefreshing] = useState(false);
@@ -795,14 +840,18 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
           if (token && snap.sessionChecked) {
             if (snap.sessionValid === false) {
-              sheetSessionTokenRef.current = '';
-              setSheetSessionToken('');
-              setSheetUser(null);
-              setSheetStaffLists({ staffAccounts: [], roleInvites: [], roleRequests: [] });
-              setSheetInquiries([]);
-              setSessionNotice(
-                'Sesi login Spreadsheet Anda telah berakhir atau akses diperbarui oleh Admin Sekolah. Silakan masuk kembali.'
-              );
+              const withinFreshLoginGrace = Date.now() - lastSheetLoginAtRef.current < 15000;
+              if (!withinFreshLoginGrace && sheetSessionTokenRef.current === token) {
+                sheetSessionTokenRef.current = '';
+                setSheetSessionToken('');
+                setSheetUser(null);
+                writeStoredSheetSession('', null);
+                setSheetStaffLists({ staffAccounts: [], roleInvites: [], roleRequests: [] });
+                setSheetInquiries([]);
+                setSessionNotice(
+                  'Sesi login Spreadsheet Anda telah berakhir atau akses diperbarui oleh Admin Sekolah. Silakan masuk kembali.'
+                );
+              }
               return true;
             }
             if (snap.currentUser) {
@@ -1060,8 +1109,20 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Auth actions (Firebase)
   const loginWithEmail = async (email: string, password: string): Promise<boolean> => {
     const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+    const authorized = await resolveUserRole(cred.user);
+    if (!authorized) {
+      const unverified = !cred.user.emailVerified;
+      await signOut(auth).catch(() => {});
+      setFirebaseUser(null);
+      setFirebaseStaffRole(null);
+      throw new Error(
+        unverified
+          ? 'Email Firebase Anda belum terverifikasi. Silakan klik tautan verifikasi di kotak masuk email Anda atau login via Spreadsheet.'
+          : 'Akun Firebase ini belum terdaftar sebagai Admin/Staf HUMAS aktif.'
+      );
+    }
     setFirebaseUser(cred.user);
-    return resolveUserRole(cred.user);
+    return true;
   };
 
   const registerWithEmail = async (name: string, email: string, password: string) => {
@@ -1126,22 +1187,51 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Auth actions (Spreadsheet)
   const activateSpreadsheetSession = useCallback(
     async (sessionToken: string, sessionUser: SpreadsheetUserSession, sheetUrl?: string) => {
+      const rawRole = String(sessionUser.role || '').trim().toLowerCase();
+      const normalizedRole: StaffRole = rawRole.includes('admin') ? 'admin' : 'humas';
+      const normalizedUser: SpreadsheetUserSession = {
+        ...sessionUser,
+        role: normalizedRole,
+        isActive: sessionUser.isActive !== false,
+      };
+
+      lastSheetLoginAtRef.current = Date.now();
       sheetSessionTokenRef.current = sessionToken;
       setSheetSessionToken(sessionToken);
-      setSheetUser(sessionUser);
+      setSheetUser(normalizedUser);
+      writeStoredSheetSession(sessionToken, normalizedUser);
       setSessionNotice('');
       setIsAccountDisabled(false);
       setFirestoreIssue('');
       if (sheetUrl) setSpreadsheetUrl(sheetUrl);
-      await refreshSpreadsheetData(sessionToken);
+
+      if (auth.currentUser && !isFirebaseStaff) {
+        signOut(auth).catch(() => {});
+        setFirebaseUser(null);
+        setFirebaseStaffRole(null);
+      }
+
+      // Refresh data & daftar staf di latar belakang agar proses masuk langsung selesai tanpa menunggu
+      void refreshSpreadsheetData(sessionToken).catch(() => {});
     },
-    [refreshSpreadsheetData]
+    [refreshSpreadsheetData, isFirebaseStaff]
   );
 
   const loginWithSpreadsheet = async (email: string, password: string): Promise<boolean> => {
     const res = await loginViaSpreadsheet(email, password);
+    if (!res?.sessionToken || !res?.user) {
+      throw new Error('Respons login Spreadsheet tidak lengkap. Silakan periksa deployment Code.gs.');
+    }
+    const rawRole = String(res.user.role || '').trim().toLowerCase();
+    const hasStaffRole = rawRole.includes('admin') || rawRole.includes('humas');
+    if (res.user.isActive === false) {
+      throw new Error('Akun Anda sedang dinonaktifkan oleh Admin Sekolah.');
+    }
+    if (!hasStaffRole) {
+      throw new Error('Akun Anda belum memiliki role Admin atau Staf HUMAS aktif.');
+    }
     await activateSpreadsheetSession(res.sessionToken, res.user, res.spreadsheetUrl);
-    return Boolean(res.user.isActive && (res.user.role === 'admin' || res.user.role === 'humas'));
+    return true;
   };
 
   const claimPrimaryAdminSpreadsheet = async (password: string, name?: string): Promise<boolean> => {
@@ -1195,6 +1285,8 @@ export const HumasProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const logout = async () => {
     resolveRoleInFlightRef.current = {};
+    lastSheetLoginAtRef.current = 0;
+    writeStoredSheetSession('', null);
     if (sheetSessionTokenRef.current) {
       const tokenToRevoke = sheetSessionTokenRef.current;
       sheetSessionTokenRef.current = '';

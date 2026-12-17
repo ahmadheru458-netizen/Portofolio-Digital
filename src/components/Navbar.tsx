@@ -55,9 +55,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       : staffRole === 'admin'
         ? 'Panel Admin'
         : 'Panel HUMAS'
-    : user
-      ? 'Status Akses'
-      : 'Login Admin / Staf';
+    : 'Login Admin / Staf';
 
   return (
     <header className="sticky top-0 z-40 border-b border-slate-200/80 dark:border-slate-800/80 glass-surface">

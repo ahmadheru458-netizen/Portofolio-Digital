@@ -549,6 +549,27 @@ function handleAuthClaimPrimary(body) {
   }
 }
 
+function findStaffRowByIdentifier_(ss, identifier) {
+  var clean = String(identifier || '').trim().toLowerCase();
+  if (!clean) return null;
+  var rows = readStaffRows_(ss);
+  for (var i = 0; i < rows.length; i++) {
+    if (rows[i].email === clean) return rows[i];
+  }
+  if (clean.indexOf('@') === -1) {
+    var matches = [];
+    for (var j = 0; j < rows.length; j++) {
+      var localPart = rows[j].email ? rows[j].email.split('@')[0] : '';
+      var staffName = String(rows[j].name || '').trim().toLowerCase();
+      if ((localPart && localPart === clean) || (staffName && staffName === clean)) {
+        matches.push(rows[j]);
+      }
+    }
+    if (matches.length === 1) return matches[0];
+  }
+  return null;
+}
+
 function handleAuthLogin(body) {
   var email = String(body.email || '').trim().toLowerCase();
   var password = String(body.password || '');
@@ -558,9 +579,10 @@ function handleAuthLogin(body) {
 
   var ss = getOrCreateSpreadsheet();
   ensureAllSheetsStructure(ss);
-  var staff = findStaffRowByEmail_(ss, email);
+  var staff = findStaffRowByIdentifier_(ss, email);
+  var resolvedEmail = staff ? staff.email : email;
 
-  if (email === PRIMARY_ADMIN_EMAIL && (!staff || !staff.passwordHash)) {
+  if (resolvedEmail === PRIMARY_ADMIN_EMAIL && (!staff || !staff.passwordHash)) {
     return jsonResponse({
       status: 'error',
       code: 'primary_unclaimed',

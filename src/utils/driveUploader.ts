@@ -50,7 +50,7 @@ export function getStoredSpreadsheetMeta(): SpreadsheetSyncMeta | null {
     const parsed = JSON.parse(raw) as SpreadsheetSyncMeta;
     if (parsed && parsed.spreadsheetUrl) return parsed;
   } catch {
-    // ignore invalid JSON
+    // ignore invalid JSON or blocked storage
   }
   return null;
 }
@@ -60,7 +60,7 @@ export function saveStoredSpreadsheetMeta(meta: SpreadsheetSyncMeta): void {
   try {
     window.localStorage.setItem(SPREADSHEET_META_KEY, JSON.stringify(meta));
   } catch {
-    // ignore storage quota errors
+    // ignore storage quota or blocked storage errors
   }
 }
 
@@ -68,23 +68,46 @@ export function getGasWebAppUrl(): string {
   const fromEnv = (import.meta.env.VITE_GAS_WEBAPP_URL as string | undefined)?.trim() || '';
   if (fromEnv) return fromEnv;
   if (typeof window !== 'undefined') {
-    const stored = window.localStorage.getItem(GAS_STORAGE_KEY);
-    if (stored === GAS_DISABLED_SENTINEL) {
-      window.localStorage.removeItem(GAS_STORAGE_KEY);
-    } else if (stored && stored.trim() && validateGasWebAppUrl(stored).valid) {
-      return stored.trim();
+    try {
+      const stored = window.localStorage.getItem(GAS_STORAGE_KEY);
+      if (stored === GAS_DISABLED_SENTINEL) {
+        window.localStorage.removeItem(GAS_STORAGE_KEY);
+      } else if (stored && stored.trim() && validateGasWebAppUrl(stored).valid) {
+        return stored.trim();
+      }
+    } catch {
+      // Ignore blocked storage
     }
   }
   return DEFAULT_GAS_WEBAPP_URL;
 }
 
+export function hasCustomGasWebAppUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const stored = window.localStorage.getItem(GAS_STORAGE_KEY);
+    return Boolean(
+      stored &&
+        stored.trim() &&
+        stored !== GAS_DISABLED_SENTINEL &&
+        stored.trim() !== DEFAULT_GAS_WEBAPP_URL
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function setCustomGasWebAppUrl(url: string): void {
   if (typeof window === 'undefined') return;
-  const trimmed = url.trim();
-  if (trimmed) {
-    window.localStorage.setItem(GAS_STORAGE_KEY, trimmed);
-  } else {
-    window.localStorage.removeItem(GAS_STORAGE_KEY);
+  try {
+    const trimmed = url.trim();
+    if (trimmed) {
+      window.localStorage.setItem(GAS_STORAGE_KEY, trimmed);
+    } else {
+      window.localStorage.removeItem(GAS_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore blocked storage
   }
 }
 
